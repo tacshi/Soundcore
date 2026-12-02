@@ -3020,7 +3020,7 @@ class RecorderController extends ChangeNotifier {
   Future<void> pauseRecord() async {
     final sent = await _sendChecked(
       DeviceCommands.pauseRecord(),
-      label: '正在暂停录音…',
+      label: '正在停止录音…',
     );
     if (!sent) return;
     // Optimistic; device will confirm via 0x18/0x82 status 0/2.
@@ -3115,7 +3115,7 @@ class RecorderController extends ChangeNotifier {
       if (status == 0) _currentRecording?.ended = true;
       _currentRecording?.finalizing =
           status == 0 && (realtimeState.active || _sttStream != null);
-      final label = status == 2 ? '已暂停' : '已停止录音';
+      const label = '已停止录音';
       if (durationSec != null && durationSec > 0) {
         statusMessage = '$label（${durationSec}s）';
       } else {

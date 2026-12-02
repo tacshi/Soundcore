@@ -98,7 +98,10 @@ class _AppShellState extends State<AppShell> {
     }
     final visible = _routes.visibleReference;
     final showRecording =
-        current != null && c.isLiveSession && !_sameRecording(current, visible);
+        current != null &&
+        c.isLiveSession &&
+        c.recording &&
+        !_sameRecording(current, visible);
     final playing = c.playingPath;
     final showPlayer =
         c.hasLoadedTrack &&
@@ -246,15 +249,15 @@ class _ActiveRecordingBar extends StatelessWidget {
                 ),
                 label: Align(
                   alignment: Alignment.centerLeft,
-                  child: Text(c.recording ? '录音中 · 打开' : '录音已暂停 · 打开'),
+                  child: Text(c.recording ? '录音中 · 打开' : '录音已停止 · 打开'),
                 ),
               ),
             ),
             if (c.recording)
               IconButton(
-                tooltip: '暂停录音',
+                tooltip: '停止录音',
                 onPressed: c.phase == AppPhase.busy ? null : c.pauseRecord,
-                icon: const Icon(Icons.pause_rounded),
+                icon: const Icon(Icons.stop_rounded),
               ),
           ],
         ),

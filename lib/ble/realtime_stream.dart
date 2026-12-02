@@ -75,6 +75,8 @@ class RealtimeBleStream {
   int _received = 0;
   bool _decryptOn = false;
   bool _starting = false;
+  bool _stopRequested = false;
+  Duration _stopSettle = const Duration(seconds: 2);
   Timer? _idleFinalizeTimer;
   Future<String?>? _finalizeInFlight;
 
@@ -89,6 +91,8 @@ class RealtimeBleStream {
   Future<void> startForFile(int fileId) async {
     if (_starting) return;
     if (_fileId == fileId && _state.active && _sink != null) {
+      _stopRequested = false;
+      _idleFinalizeTimer?.cancel();
       _log('already streaming file $fileId');
       return;
     }
@@ -140,6 +144,8 @@ class RealtimeBleStream {
     _fileId = fileId;
     _received = offset;
     _decryptOn = false;
+    _stopRequested = false;
+    _idleFinalizeTimer?.cancel();
     _log('open $path (append offset=$offset)');
   }
 
@@ -195,7 +201,11 @@ class RealtimeBleStream {
       final n = _writeSlices(pkt.raw);
       if (n > 0) {
         _received += n;
-        _idleFinalizeTimer?.cancel();
+        if (_stopRequested) {
+          _armIdleFinalizeTimer();
+        } else {
+          _idleFinalizeTimer?.cancel();
+        }
         _emit(
           _state.copyWith(
             active: true,
@@ -247,10 +257,16 @@ class RealtimeBleStream {
   }
 
   /// Call when recording pauses/stops — finalize after a short idle settle.
-  void onRecordingStopped() {
+  void onRecordingStopped({Duration settle = const Duration(seconds: 2)}) {
     if (!_state.active && _sink == null) return;
+    _stopRequested = true;
+    _stopSettle = settle;
+    _armIdleFinalizeTimer();
+  }
+
+  void _armIdleFinalizeTimer() {
     _idleFinalizeTimer?.cancel();
-    _idleFinalizeTimer = Timer(const Duration(seconds: 2), () {
+    _idleFinalizeTimer = Timer(_stopSettle, () {
       unawaited(_finalize(keepActive: false, reason: 'recording_stopped'));
     });
   }
@@ -281,6 +297,7 @@ class RealtimeBleStream {
     required String reason,
     required String emptyMessage,
   }) async {
+    _stopRequested = false;
     _idleFinalizeTimer?.cancel();
     final path = _path;
     final id = _fileId;

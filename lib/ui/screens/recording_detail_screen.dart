@@ -413,7 +413,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
                       Expanded(
                         child: Text(
                           recording.paused
-                              ? '已暂停'
+                              ? '已停止'
                               : recording.live
                               ? (recording.provider == SttProvider.moss
                                     ? '录音中'
@@ -759,7 +759,7 @@ class _LiveControls extends StatelessWidget {
               Expanded(
                 child: Text(
                   recording.live
-                      ? (recording.paused ? '已暂停' : '录音中')
+                      ? (recording.paused ? '已停止' : '录音中')
                       : '正在保存录音',
                   style: const TextStyle(color: AppColors.textSecondary),
                 ),
@@ -788,8 +788,8 @@ class _LiveControls extends StatelessWidget {
                 FilledButton.icon(
                   key: const ValueKey('pause-recording'),
                   onPressed: c.phase == AppPhase.busy ? null : c.pauseRecord,
-                  icon: const Icon(Icons.pause_rounded),
-                  label: const Text('暂停'),
+                  icon: const Icon(Icons.stop_rounded),
+                  label: const Text('停止'),
                 ),
             ],
           ),

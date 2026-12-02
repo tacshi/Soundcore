@@ -386,6 +386,34 @@ void main() {
     },
   );
 
+  testWidgets(
+    'stopping from the app hides the bottom bar even while live stream drains and labels stop as 停止',
+    (tester) async {
+      final c = _RecordingController()..connected = true;
+      addTearDown(c.dispose);
+      await pump(tester, c, const AppShell());
+      await tester.tap(find.byKey(const ValueKey('nav-device')));
+      await tester.pumpAndSettle();
+      expect(find.text('停止'), findsOneWidget);
+      expect(find.text('暂停'), findsNothing);
+
+      c.start('first', 'First recording');
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('active-recording-bar')),
+        findsOneWidget,
+      );
+
+      c.draining = true;
+      await c.pauseRecord();
+      await tester.pumpAndSettle();
+      expect(c.isLiveSession, isTrue);
+      expect(find.byKey(const ValueKey('active-recording-bar')), findsNothing);
+    },
+  );
+
   testWidgets('live detail permits pause before audio identity arrives', (
     tester,
   ) async {
@@ -400,6 +428,7 @@ void main() {
     addTearDown(c.dispose);
     await pump(tester, c, const RecordingDetailScreen(reference: reference));
     expect(find.byKey(const ValueKey('pause-recording')), findsOneWidget);
+    expect(find.text('停止'), findsOneWidget);
   });
 
   testWidgets(
@@ -1023,8 +1052,9 @@ class _RecordingController extends RecorderController {
   RecordingReference? _current;
   @override
   RecordingReference? get currentRecordingReference => _current;
+  bool draining = false;
   @override
-  bool get isLiveSession => recording;
+  bool get isLiveSession => recording || draining;
   @override
   bool get fileProcessingBusy => recording || processingBusy;
   @override

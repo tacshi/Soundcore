@@ -84,4 +84,38 @@ void main() {
     expect(await stream.stop(), isNull);
     expect(await _export(fileId).exists(), isFalse);
   });
+
+  test(
+    'trailing audio slice after stop still finalizes instead of sticking active',
+    () async {
+      const fileId = 1700000103;
+      final packets = StreamController<DecodedPacket>.broadcast();
+      final stream = RealtimeBleStream(
+        packets: packets.stream,
+        write: (_) async {},
+        crypto: DeviceCrypto(),
+      );
+      addTearDown(() async {
+        await stream.dispose();
+        await packets.close();
+        if (await _export(fileId).exists()) await _export(fileId).delete();
+      });
+
+      await stream.startForFile(fileId);
+      final settled = stream.stateStream.firstWhere((s) => !s.active);
+
+      stream.onRecordingStopped(settle: const Duration(milliseconds: 50));
+      final slicePayload = <int>[
+        0x01, 0x00, 0x00, 0x00, // seq=1
+        0x00, // flags
+        ...List<int>.filled(160, 0x2A), // 160-B opus frame
+      ];
+      packets.add(_rx(RxCmd.transportType, RxCmd.fileSliceId, slicePayload));
+
+      final state = await settled.timeout(const Duration(seconds: 2));
+      expect(state.active, isFalse);
+      expect(state.bytesReceived, 160);
+      expect(await _export(fileId).length(), 160);
+    },
+  );
 }

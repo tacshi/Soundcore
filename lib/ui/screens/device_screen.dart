@@ -149,10 +149,10 @@ class DeviceScreen extends StatelessWidget {
                       const SizedBox(width: 10),
                       Expanded(
                         child: AccentButton(
-                          label: '暂停',
-                          icon: Icons.pause_rounded,
+                          label: '停止',
+                          icon: Icons.stop_rounded,
                           filled: false,
-                          color: AppColors.amber,
+                          color: AppColors.coral,
                           onPressed: !c.recording || c.phase == AppPhase.busy
                               ? null
                               : c.pauseRecord,
