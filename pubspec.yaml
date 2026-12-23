@@ -41,6 +41,7 @@ dependencies:
   path: ^1.9.1
   web_socket_channel: ^3.0.2
   pointycastle: ^4.0.0
+  audio_session: ^0.2.4
   just_audio: ^0.10.6
   http: ^1.6.0
   flutter_opus: ^1.0.4

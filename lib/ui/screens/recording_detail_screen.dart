@@ -14,6 +14,7 @@ import '../../state/recorder_controller.dart';
 import '../../theme/app_theme.dart';
 import '../widgets/inline_player.dart';
 import '../widgets/scan_sheet.dart';
+import 'files_screen.dart';
 
 class RecordingDetailScreen extends StatefulWidget {
   const RecordingDetailScreen({super.key, required this.reference});
@@ -1139,6 +1140,7 @@ class _DeviceDownload extends StatelessWidget {
     if (id == null) return const SizedBox.shrink();
     final file = c.files.where((file) => file.fileId == id).firstOrNull;
     final downloading = c.activeBleDownloadFileId == id;
+    final openingWifi = c.wifiExportStarting || c.isWifiExportSession;
     return Padding(
       padding: const EdgeInsets.only(bottom: 20),
       child: Column(
@@ -1160,6 +1162,26 @@ class _DeviceDownload extends StatelessWidget {
                   : '下载录音',
             ),
           ),
+          if (c.connected && file != null) ...[
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: c.canStartWifiExport && !recording.audioLocked
+                  ? () => startWifiExport(
+                      context,
+                      c,
+                      files: [file],
+                      showErrorToast: true,
+                    )
+                  : null,
+              icon: const Icon(Icons.wifi_rounded),
+              label: Text(openingWifi ? '正在开启 Wi-Fi…' : '通过 Wi-Fi 下载'),
+            ),
+            if (openingWifi)
+              TextButton(
+                onPressed: c.cancelWifiExport,
+                child: const Text('取消 Wi-Fi 下载'),
+              ),
+          ],
           if (downloading) ...[
             const SizedBox(height: 12),
             const LinearProgressIndicator(minHeight: 3),

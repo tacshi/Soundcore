@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:anker_recorder/state/recorder_controller.dart';
 import 'package:anker_recorder/protocol/models.dart';
+import 'package:anker_recorder/wifi/wifi_export_service.dart';
 import 'package:anker_recorder/ui/screens/files_screen.dart';
 import 'package:anker_recorder/ui/screens/recording_detail_screen.dart';
 import 'package:anker_recorder/ui/widgets/widgets.dart';
@@ -87,16 +88,36 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       await tester.pump();
       expect(find.byTooltip('正在下载'), findsOneWidget);
+      final wifiAll = find.ancestor(
+        of: find.text('通过 Wi-Fi 下载全部'),
+        matching: find.byType(OutlinedButton),
+      );
+      expect(tester.widget<OutlinedButton>(wifiAll).onPressed, isNotNull);
+      await tester.tap(wifiAll);
+      await tester.pump();
+      expect(c.wifiExportCalls, 1);
+
       final download = iconButton('通过蓝牙下载');
       expect(tester.widget<IconButton>(download).onPressed, isNotNull);
       await tester.tap(download);
       await tester.pump();
       expect(c.downloadingFileId, 102);
+
+      // Even during an active manual BLE download, Wi-Fi transfer stays enabled
+      // and multi-select remains usable to pick files for Wi-Fi transfer.
+      expect(tester.widget<OutlinedButton>(wifiAll).onPressed, isNotNull);
+      await tester.longPress(
+        find.byKey(const ValueKey('device-recording-row-102')),
+      );
+      await tester.pump();
+      expect(c.selectedFileIds, {102});
+      final saveSelected = iconButton('下载所选');
+      expect(tester.widget<IconButton>(saveSelected).onPressed, isNotNull);
     },
   );
 
   testWidgets(
-    'detail download shows progress and enables sharing while backlog continues',
+    'detail download shows progress, offers Wi-Fi transfer, and enables sharing while backlog continues',
     (tester) async {
       final c = _AutoTransferController();
       addTearDown(c.dispose);
@@ -110,15 +131,26 @@ void main() {
           ),
         ),
       );
-      expect(
-        tester.widget<IconButton>(iconButton('分享录音')).onPressed,
-        isNull,
+      expect(tester.widget<IconButton>(iconButton('分享录音')).onPressed, isNull);
+      final wifiButton = find.ancestor(
+        of: find.text('通过 Wi-Fi 下载'),
+        matching: find.byType(OutlinedButton),
       );
+      expect(tester.widget<OutlinedButton>(wifiButton).onPressed, isNotNull);
       await tester.tap(find.text('下载录音'));
       await tester.pump();
       expect(c.downloadingFileId, 102);
       expect(find.text('下载中…'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(tester.widget<OutlinedButton>(wifiButton).onPressed, isNotNull);
+      await tester.tap(wifiButton);
+      await tester.pump();
+      expect(c.lastWifiTargetIds, [102]);
+      c.wifiError = '等待 SoftAP IP（1A05）超时';
+      await tester.tap(wifiButton);
+      await tester.pump();
+      expect(find.text('等待 SoftAP IP（1A05）超时'), findsOneWidget);
+      c.wifiError = null;
       c.finishDownload();
       await tester.pump();
       expect(c.autoTransferActive, isTrue);
@@ -385,10 +417,23 @@ class _AutoTransferController extends RecorderController {
     ];
   }
 
+  int wifiExportCalls = 0;
+  List<int>? lastWifiTargetIds;
+  String? wifiError;
+
   @override
   bool get autoTransferActive => true;
   @override
   int? get activeBleDownloadFileId => downloadingFileId ?? 103;
+  @override
+  Future<WifiEndpoint?> beginWifiExport({List<OfflineFileEntry>? files}) async {
+    wifiExportCalls++;
+    lastWifiTargetIds = files?.map((f) => f.fileId).toList();
+    errorMessage = wifiError;
+    notifyListeners();
+    return null;
+  }
+
   @override
   Future<void> downloadFileOverBle(OfflineFileEntry file) async {
     downloadingFileId = file.fileId;
