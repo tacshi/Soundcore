@@ -511,17 +511,24 @@ class _DeviceFilesTab extends StatelessWidget {
           )
           .audioLocked,
     );
-    final anyDownloadLocked = c.unexportedFiles.any(
+    final downloadableTargets = c.unexportedFiles.where(
       (file) =>
-          c.recordingView(RecordingReference(fileId: file.fileId)).audioLocked,
+          !c.recordingView(RecordingReference(fileId: file.fileId)).audioLocked,
     );
+    final canSelect =
+        !c.isExporting &&
+        !c.needsWifiJoin &&
+        !c.isWifiExportSession &&
+        !c.wifiExportStarting &&
+        c.phase != AppPhase.connecting &&
+        (c.phase != AppPhase.busy || c.bleDownloadActive);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!c.selecting && downloadableCount > 0)
           OutlinedButton.icon(
-            onPressed: c.connected && !busy && !anyDownloadLocked
+            onPressed: c.canStartWifiExport && downloadableTargets.isNotEmpty
                 ? () => startWifiExport(context, c)
                 : null,
             icon: const Icon(Icons.wifi_rounded),
@@ -542,12 +549,15 @@ class _DeviceFilesTab extends StatelessWidget {
                     )
                     .every((file) => c.selectedFileIds.contains(file.fileId)),
             saveLabel: selectedDownloadableCount == 0 ? '所选已下载' : '下载所选',
-            onSelectAll: busy ? null : c.selectAllFiles,
-            onClear: busy || c.selectedFileIds.isEmpty
+            onSelectAll: !canSelect ? null : c.selectAllFiles,
+            onClear: !canSelect || c.selectedFileIds.isEmpty
                 ? null
                 : c.clearSelection,
-            onCancel: busy ? null : c.toggleSelecting,
-            onSave: busy || selectedLocked || selectedDownloadableCount == 0
+            onCancel: !canSelect ? null : c.toggleSelecting,
+            onSave:
+                !c.canStartWifiExport ||
+                    selectedLocked ||
+                    selectedDownloadableCount == 0
                 ? null
                 : () => startWifiExport(context, c),
             onDelete: busy || selectedLocked || c.selectedFileIds.isEmpty
@@ -609,7 +619,7 @@ class _DeviceFilesTab extends StatelessWidget {
                         hasLocal: hasLocal,
                         downloading: downloading,
                         onTap: c.selecting
-                            ? (busy || locked
+                            ? (!canSelect || locked
                                   ? null
                                   : () => c.toggleFileSelected(f.fileId))
                             : () => RecordingNavigation.open(
@@ -619,7 +629,7 @@ class _DeviceFilesTab extends StatelessWidget {
                                   path: c.localPathFor(f.fileId),
                                 ),
                               ),
-                        onLongPress: busy || locked
+                        onLongPress: !canSelect || locked
                             ? null
                             : () {
                                 HapticFeedback.selectionClick();
@@ -774,10 +784,24 @@ class _LocalExportCard extends StatelessWidget {
   }
 }
 
-/// Kick SoftAP export + join sheet (shared by Home / Files body).
-Future<void> startWifiExport(BuildContext context, RecorderController c) async {
-  final ep = await c.beginWifiExport();
-  if (ep == null || !context.mounted) return;
+/// Kick SoftAP export + join sheet (shared by Home / Files body / Detail).
+Future<void> startWifiExport(
+  BuildContext context,
+  RecorderController c, {
+  List<OfflineFileEntry>? files,
+  bool showErrorToast = false,
+}) async {
+  final ep = await c.beginWifiExport(files: files);
+  if (!context.mounted) return;
+  if (ep == null) {
+    final err = c.errorMessage;
+    if (showErrorToast && err != null && err.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(err), backgroundColor: AppColors.coral),
+      );
+    }
+    return;
+  }
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,

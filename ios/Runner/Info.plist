@@ -85,6 +85,7 @@
 	<string>Soundcore Manager connects directly to your recorder's Wi-Fi hotspot to export recordings.</string>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>audio</string>
 		<string>bluetooth-central</string>
 	</array>
 </dict>

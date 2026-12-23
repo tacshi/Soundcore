@@ -23,10 +23,15 @@ void main() {
           (_) async => directory.path,
         );
     ble = _Ble();
-    controller = RecorderController(loadPersistedState: false, ble: ble)
-      ..connected = true
-      ..encryptReady = true
-      ..phase = AppPhase.ready;
+    controller =
+        RecorderController(
+            loadPersistedState: false,
+            ble: ble,
+            wifiSoftApStartupDelay: Duration.zero,
+          )
+          ..connected = true
+          ..encryptReady = true
+          ..phase = AppPhase.ready;
   });
 
   tearDown(() async {
@@ -155,6 +160,46 @@ void main() {
 
     expect(controller.files.map((f) => f.fileId), [103, 102]);
   });
+
+  test('Wi-Fi export preempts a running BLE auto-transfer backlog', () async {
+    await startBacklog();
+    expect(controller.autoTransferActive, isTrue);
+    expect(controller.canStartWifiExport, isTrue);
+
+    final ep = await controller.beginWifiExport();
+    expect(ep, isNotNull);
+    expect(ep!.ip, '192.168.4.1');
+    expect(ep.port, 443);
+    expect(controller.autoTransferActive, isFalse);
+    expect(controller.phase, AppPhase.busy);
+    expect(controller.needsWifiJoin, isTrue);
+    expect(ble.wifiConfigRequests, 1);
+
+    await controller.cancelWifiExport();
+  });
+
+  test('Wi-Fi export preempts an active manual BLE download', () async {
+    controller.autoRealtime = false;
+    await controller.listFiles();
+    ble.filePage([103, 102]);
+    await _until(() => controller.files.length == 2);
+
+    final target = controller.files.singleWhere((f) => f.fileId == 102);
+    final manualDownload = controller.downloadFileOverBle(target);
+    await _until(() => ble.downloads.contains(102));
+    expect(controller.downloadingFileId, 102);
+    expect(controller.canStartWifiExport, isTrue);
+
+    final ep = await controller.beginWifiExport(files: [target]);
+    await manualDownload;
+    expect(ep, isNotNull);
+    expect(controller.downloadingFileId, isNull);
+    expect(controller.phase, AppPhase.busy);
+    expect(controller.needsWifiJoin, isTrue);
+    expect(ble.wifiConfigRequests, 1);
+
+    await controller.cancelWifiExport();
+  });
 }
 
 Future<void> _until(bool Function() ready) async {
@@ -173,6 +218,7 @@ class _Ble extends BleService {
   final _packets = StreamController<DecodedPacket>.broadcast();
   final downloads = <int>[];
   final failDownloads = <int>{};
+  int wifiConfigRequests = 0;
 
   // The list reports 20 units per frame; finish() sends one 160-byte frame.
   void filePage(List<int> ids, {int listSize = 20}) {
@@ -238,6 +284,28 @@ class _Ble extends BleService {
       downloads.add(id);
       if (failDownloads.contains(id)) throw StateError('BLE request failed');
       _emit(0x07, Uint8List(10));
+    } else if (frame[5] == 0x1A && frame[6] == 0x05) {
+      wifiConfigRequests++;
+      // Reverse-ordered IPv4 bytes at raw[9..12] (192.168.4.1) + LE port 443.
+      final raw = Uint8List(16)
+        ..[4] = 1
+        ..[5] = 0x1A
+        ..[6] = 0x05
+        ..[9] = 1
+        ..[10] = 4
+        ..[11] = 168
+        ..[12] = 192
+        ..[13] = 443 & 0xFF
+        ..[14] = (443 >> 8) & 0xFF;
+      _packets.add(
+        DecodedPacket(
+          raw: raw,
+          statusByte: 1,
+          cmdType: 0x1A,
+          cmdId: 0x05,
+          payload: raw.sublist(9, 15),
+        ),
+      );
     }
   }
 

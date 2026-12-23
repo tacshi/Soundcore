@@ -25,6 +25,7 @@ import '../ble/ble_file_pull.dart';
 import '../ble/realtime_stream.dart';
 import '../crypto/btsnoop_parser.dart';
 import '../crypto/device_crypto.dart';
+import '../platform/background_playback_service.dart';
 import '../platform/background_sync_service.dart';
 import '../protocol/commands.dart';
 import '../protocol/frame.dart';
@@ -70,13 +71,16 @@ class RecorderController extends ChangeNotifier {
     SonioxSttService? sonioxSpeech,
     MossSttService? mossSpeech,
     MossJobStore? mossJobStore,
+    BackgroundPlaybackService? backgroundPlayback,
     this.recordingShortcutScanTimeout = const Duration(seconds: 30),
+    this.wifiSoftApStartupDelay = WifiExportService.softApStartupDelay,
   }) : _ble = ble ?? BleService(),
        _appleSpeech = appleSpeech ?? AppleSpeechService(),
        _sonioxStt = sonioxSpeech ?? SonioxSttService(),
        _mossStt = mossSpeech ?? MossSttService(),
        _persistedDeviceLoader = persistedDeviceLoader ?? DeviceStore.load,
-       _persistAuth = loadPersistedState {
+       _persistAuth = loadPersistedState,
+       _backgroundPlayback = backgroundPlayback ?? BackgroundPlaybackService() {
     _subs.add(
       _ble.scanResults.listen((list) {
         devices = list;
@@ -117,7 +121,7 @@ class RecorderController extends ChangeNotifier {
       _ble.connectionState.listen((up) {
         connected = up;
         if (!up) {
-          final wifiHandoff = isWifiExportSession;
+          final wifiHandoff = isWifiExportSession || _wifiExportStarting;
           // Ignore transient "not ready" while a connect attempt is still running.
           // Emitting false mid-GATT used to force phase=idle and re-enable multi-tap.
           if (phase == AppPhase.connecting || _ble.isConnecting) {
@@ -150,7 +154,6 @@ class RecorderController extends ChangeNotifier {
           unawaited(_realtime.stop());
           realtimeState = const RealtimeStreamState();
           unawaited(_finishStreamStt());
-          unawaited(stopPlayback());
           // Reconnect unexpected drops immediately, except for the expected
           // BLE→Wi-Fi handoff; that reconnect starts after transfer cleanup.
           if (bound && !_explicitDisconnect && !wifiHandoff) {
@@ -2163,12 +2166,26 @@ class RecorderController extends ChangeNotifier {
   DateTime _lastPositionNotify = DateTime.fromMillisecondsSinceEpoch(0);
 
   void _wirePlayer() {
+    _backgroundPlayback.bindHandlers(
+      BackgroundPlaybackHandlers(
+        onPlay: play,
+        onPause: pause,
+        onTogglePlayPause: togglePlayPause,
+        onStop: stopPlayback,
+        onSeekBy: seekBy,
+        onSeekTo: seekTo,
+      ),
+    );
     _subs.add(
       _player.playerStateStream.listen((s) {
+        final changed = isPlaying != s.playing;
         isPlaying = s.playing;
         // Clear sticky "正在播放" header once audio is no longer playing.
         if (!s.playing) {
           _clearPlayingStatus();
+        }
+        if (changed && playingPath != null) {
+          _syncBackgroundPlayback();
         }
         notifyListeners();
       }),
@@ -2188,6 +2205,9 @@ class RecorderController extends ChangeNotifier {
     _subs.add(
       _player.durationStream.listen((d) {
         duration = d ?? Duration.zero;
+        if (playingPath != null) {
+          _syncBackgroundPlayback();
+        }
         notifyListeners();
       }),
     );
@@ -2200,9 +2220,36 @@ class RecorderController extends ChangeNotifier {
           _clearPlayingStatus();
           unawaited(_player.seek(Duration.zero));
           unawaited(_player.pause());
+          if (playingPath != null) {
+            _syncBackgroundPlayback(playing: false, position: Duration.zero);
+          }
           notifyListeners();
         }
       }),
+    );
+  }
+
+  String _backgroundPlaybackTitle() {
+    final path = playingPath;
+    if (path == null) return '安克录音豆';
+    return recordingView(
+      RecordingReference(
+        fileId: playingFileId ?? fileIdFromPath(path),
+        path: path,
+      ),
+    ).title;
+  }
+
+  void _syncBackgroundPlayback({bool? playing, Duration? position}) {
+    if (_disposed || playingPath == null) return;
+    unawaited(
+      _backgroundPlayback.updateState(
+        title: _backgroundPlaybackTitle(),
+        duration: duration,
+        position: position ?? this.position,
+        playing: playing ?? isPlaying,
+        speed: playbackSpeed,
+      ),
     );
   }
 
@@ -2217,7 +2264,9 @@ class RecorderController extends ChangeNotifier {
 
   final BleService _ble;
   final PersistedDeviceLoader _persistedDeviceLoader;
+  final BackgroundPlaybackService _backgroundPlayback;
   final Duration recordingShortcutScanTimeout;
+  final Duration wifiSoftApStartupDelay;
   late final Future<void> _settingsLoaded;
   bool _settingsReady = false;
   late final Future<void> _persistedDeviceLoaded;
@@ -2232,9 +2281,13 @@ class RecorderController extends ChangeNotifier {
   bool autoRealtime = true;
   bool _autoTransferRunning = false;
   Completer<void>? _autoTransferDone;
+  Completer<void>? _manualBleDownloadDone;
   bool _autoTransferYieldRequested = false;
+  bool _wifiExportStarting = false;
   int? _autoDownloadingFileId;
   bool get autoTransferActive => _autoTransferRunning;
+  bool get bleDownloadActive => autoTransferActive || downloadingFileId != null;
+  bool get wifiExportStarting => _wifiExportStarting;
   int? get activeBleDownloadFileId =>
       downloadingFileId ?? _autoDownloadingFileId;
   bool get canDownloadOverBle =>
@@ -2244,8 +2297,18 @@ class RecorderController extends ChangeNotifier {
       downloadingFileId == null &&
       !isWifiExportSession &&
       !isExporting &&
+      !_wifiExportStarting &&
       phase != AppPhase.connecting &&
       (phase != AppPhase.busy || autoTransferActive);
+  bool get canStartWifiExport =>
+      connected &&
+      !_liveProcessing &&
+      !realtimeState.active &&
+      !isWifiExportSession &&
+      !isExporting &&
+      !_wifiExportStarting &&
+      phase != AppPhase.connecting &&
+      (phase != AppPhase.busy || bleDownloadActive);
   bool get blocksRecordingControl =>
       phase == AppPhase.busy && !_autoTransferRunning;
   RealtimeStreamState realtimeState = const RealtimeStreamState();
@@ -2384,9 +2447,6 @@ class RecorderController extends ChangeNotifier {
   final Map<int, Map<String, String>> speakerAliasesByFileId = {};
   Future<void> _transcriptsLoaded = Future<void>.value();
 
-  /// Legacy expand id (device list no longer expands for playback).
-  int? expandedFileId;
-
   String? playingPath;
 
   /// File id of the currently loaded local track (if parseable from path).
@@ -2408,12 +2468,6 @@ class RecorderController extends ChangeNotifier {
   ];
 
   bool get hasLoadedTrack => playingPath != null;
-
-  String get playingTitle {
-    final path = playingPath;
-    if (path == null) return '';
-    return path.split('/').last;
-  }
 
   double get playbackProgress {
     if (duration.inMilliseconds <= 0) return 0;
@@ -2708,7 +2762,6 @@ class RecorderController extends ChangeNotifier {
     _postBindFileRefreshTimer?.cancel();
     _stopBatteryPoll();
     await _wifi.cancel();
-    await stopPlayback();
     if (info != null) lastKnownInfo = info;
     if (activeDevice != null) lastKnownDevice = activeDevice;
     await _ble.disconnect();
@@ -3237,6 +3290,15 @@ class RecorderController extends ChangeNotifier {
     await done.future;
   }
 
+  Future<void> _yieldBleDownloads() async {
+    await _yieldAutoTransfer();
+    final manualDone = _manualBleDownloadDone;
+    if (manualDone != null && !manualDone.isCompleted) {
+      _blePull.cancel();
+      await manualDone.future;
+    }
+  }
+
   var _fileListPage = 0;
   var _loadingFileListPages = false;
   final List<OfflineFileEntry> _fileListPages = [];
@@ -3402,7 +3464,7 @@ class RecorderController extends ChangeNotifier {
     if (_loadingFileListPages || downloadingFileId != null) return;
     if (!connected || !_ble.isConnected || files.isEmpty) return;
     if (recording || info?.recording == true || realtimeState.active) return;
-    if (isWifiExportSession || isExporting) return;
+    if (isWifiExportSession || isExporting || _wifiExportStarting) return;
     if (phase == AppPhase.connecting || phase == AppPhase.busy) return;
 
     _autoTransferRunning = true;
@@ -3487,7 +3549,9 @@ class RecorderController extends ChangeNotifier {
       _autoDownloadingFileId = null;
       _autoTransferRunning = false;
       _autoTransferDone = null;
-      if (downloadingFileId == null) {
+      if (downloadingFileId == null &&
+          !_wifiExportStarting &&
+          !isWifiExportSession) {
         phase = connected ? AppPhase.ready : AppPhase.idle;
       }
       done.complete();
@@ -3498,6 +3562,8 @@ class RecorderController extends ChangeNotifier {
   bool get _shouldYieldAutoTransfer =>
       _disposed ||
       _autoTransferYieldRequested ||
+      _wifiExportStarting ||
+      isWifiExportSession ||
       !autoRealtime ||
       !connected ||
       !_ble.isConnected ||
@@ -3526,6 +3592,7 @@ class RecorderController extends ChangeNotifier {
       return;
     }
 
+    final manualDone = _manualBleDownloadDone = Completer<void>();
     downloadingFileId = file.fileId;
     phase = AppPhase.busy;
     errorMessage = null;
@@ -3534,13 +3601,20 @@ class RecorderController extends ChangeNotifier {
     var lastProgressAt = DateTime.fromMillisecondsSinceEpoch(0);
     try {
       await _yieldAutoTransfer();
+      if (_wifiExportStarting || isWifiExportSession) return;
       // The auto transfer may have finished this file while yielding.
       if ((await _completeLocalExportIds([file])).contains(file.fileId)) {
         statusMessage = '已下载 ${file.title}';
         return;
       }
       if (!encryptReady) await establishEncryptSession();
-      if (!connected || !_ble.isConnected || _liveProcessing) return;
+      if (!connected ||
+          !_ble.isConnected ||
+          _liveProcessing ||
+          _wifiExportStarting ||
+          isWifiExportSession) {
+        return;
+      }
 
       phase = AppPhase.busy;
       notifyListeners();
@@ -3564,15 +3638,27 @@ class RecorderController extends ChangeNotifier {
       _registerExportedPaths([path]);
       statusMessage = '已下载 ${file.title}';
     } on BleFilePullCancelled {
-      statusMessage = '已取消下载';
+      if (!_wifiExportStarting && !isWifiExportSession) {
+        statusMessage = '已取消下载';
+      }
     } catch (e) {
-      errorMessage = '下载失败，请重新连接设备后重试';
-      statusMessage = '下载失败';
+      if (!_wifiExportStarting && !isWifiExportSession) {
+        errorMessage = '下载失败，请重新连接设备后重试';
+        statusMessage = '下载失败';
+      }
     } finally {
       downloadingFileId = null;
-      phase = connected ? AppPhase.ready : AppPhase.idle;
+      if (!_wifiExportStarting && !isWifiExportSession) {
+        phase = connected ? AppPhase.ready : AppPhase.idle;
+      }
+      if (identical(_manualBleDownloadDone, manualDone)) {
+        _manualBleDownloadDone = null;
+      }
+      if (!manualDone.isCompleted) manualDone.complete();
       notifyListeners();
-      _scheduleAutoTransferMissing();
+      if (!_wifiExportStarting && !isWifiExportSession) {
+        _scheduleAutoTransferMissing();
+      }
     }
   }
 
@@ -3805,9 +3891,6 @@ class RecorderController extends ChangeNotifier {
               removed.any((item) => ExportCatalog.fileIdFromPath(item) == id));
     });
     _registerExportedPaths(exportedPaths);
-    if (expandedLocalPath != null && selected.contains(expandedLocalPath)) {
-      expandedLocalPath = null;
-    }
     await _persistTranscripts();
     statusMessage = failed.isEmpty
         ? '已删除 $deleted 个本地录音'
@@ -3861,7 +3944,6 @@ class RecorderController extends ChangeNotifier {
         .toList();
     exportedPaths = [];
     _registerExportedPaths(renamedPaths);
-    if (expandedLocalPath == path) expandedLocalPath = targetPath;
     await _persistTranscripts();
 
     statusMessage = '已重命名为 $targetName';
@@ -4099,53 +4181,93 @@ class RecorderController extends ChangeNotifier {
   int _wifiExportRun = 0;
 
   /// Open device SoftAP and wait for IP:port. UI should then prompt join.
-  Future<WifiEndpoint?> beginWifiExport() async {
+  ///
+  /// Any active BLE download (auto-transfer or manual single-file pull) yields
+  /// immediately so Wi-Fi fast transfer is always available.
+  Future<WifiEndpoint?> beginWifiExport({List<OfflineFileEntry>? files}) async {
     if (_liveProcessing) {
       errorMessage = '录音保存后再导出';
       notifyListeners();
       return null;
     }
-    _wifiExportRun++;
     if (!_ble.isConnected) {
       errorMessage = '请先通过 BLE 连接';
       notifyListeners();
       return null;
     }
-    final targets =
-        (selectedFileIds.isNotEmpty ? selectedUnexportedFiles : unexportedFiles)
-            .where(
-              (file) => !_isRecordingAudioLocked(
-                file.fileId,
-                localPathFor(file.fileId),
-              ),
-            )
-            .toList();
-    if (targets.isEmpty) {
-      errorMessage = selectedFileIds.isNotEmpty ? '所选录音均已导出' : '所有录音均已导出';
+    if (!canStartWifiExport) {
+      errorMessage = '请等待当前操作完成后再试';
       notifyListeners();
       return null;
     }
-    _pendingExportTargets = List.of(targets);
+    final requested =
+        files ??
+        (selectedFileIds.isNotEmpty
+            ? selectedUnexportedFiles
+            : unexportedFiles);
+    var targets = requested
+        .where(
+          (file) =>
+              !_isRecordingAudioLocked(file.fileId, localPathFor(file.fileId)),
+        )
+        .toList();
+    if (targets.isEmpty) {
+      errorMessage = files != null
+          ? '录音正在保存，请稍后再试'
+          : (selectedFileIds.isNotEmpty ? '所选录音均已导出' : '所有录音均已导出');
+      notifyListeners();
+      return null;
+    }
 
+    final run = ++_wifiExportRun;
+    _wifiExportStarting = true;
+    _pendingExportTargets = List.of(targets);
     errorMessage = null;
     phase = AppPhase.busy;
     statusMessage = '正在准备下载…';
     notifyListeners();
 
-    // Ensure ECDH session before SoftAP so file keys can be unwrapped.
-    if (!encryptReady) {
-      final ok = await establishEncryptSession();
-      if (!ok) {
-        statusMessage = '录音暂时无法解密，请重新连接设备后重试';
-        notifyListeners();
-      }
-    }
-
-    statusMessage = '正在开启设备 Wi‑Fi…';
-    notifyListeners();
-
     try {
+      await _yieldBleDownloads();
+      if (_disposed || run != _wifiExportRun) return null;
+      if (!connected || !_ble.isConnected || _liveProcessing) {
+        _pendingExportTargets = [];
+        phase = connected ? AppPhase.ready : AppPhase.idle;
+        statusMessage = null;
+        notifyListeners();
+        return null;
+      }
+
+      // Drop any target that finished downloading locally while yielding BLE.
+      final completeIds = await _completeLocalExportIds(targets);
+      if (_disposed || run != _wifiExportRun) return null;
+      targets = targets
+          .where((file) => !completeIds.contains(file.fileId))
+          .toList();
+      if (targets.isEmpty) {
+        _pendingExportTargets = [];
+        phase = connected ? AppPhase.ready : AppPhase.idle;
+        statusMessage = '录音已下载';
+        notifyListeners();
+        return null;
+      }
+      _pendingExportTargets = List.of(targets);
+
+      // Ensure ECDH session before SoftAP so file keys can be unwrapped.
+      if (!encryptReady) {
+        final ok = await establishEncryptSession();
+        if (_disposed || run != _wifiExportRun) return null;
+        if (!ok) {
+          statusMessage = '录音暂时无法解密，请重新连接设备后重试';
+          notifyListeners();
+        }
+      }
+
+      statusMessage = '正在开启设备 Wi‑Fi…';
+      notifyListeners();
+
       final ep = await _wifi.openSoftAp(
+        startupDelay: wifiSoftApStartupDelay,
         onConfigured: () async {
           // Match Soundcore SDK handleConfigSuccess(): preserve the encryption
           // session, disconnect BLE, then let the recorder finish SoftAP startup.
@@ -4153,16 +4275,21 @@ class RecorderController extends ChangeNotifier {
           await _ble.disconnect();
         },
       );
+      if (_disposed || run != _wifiExportRun) return null;
       statusMessage = '请连接 Wi‑Fi「${ep.ssid}」，然后点「继续导出」';
       // Stay "busy" while awaiting join so other ops don't collide.
       notifyListeners();
       return ep;
     } catch (e) {
+      if (_disposed || run != _wifiExportRun) return null;
       errorMessage = e.toString();
       phase = connected ? AppPhase.ready : AppPhase.idle;
       statusMessage = null;
       notifyListeners();
       return null;
+    } finally {
+      _wifiExportStarting = false;
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -4242,30 +4369,9 @@ class RecorderController extends ChangeNotifier {
 
   // ── Playback (local exported files only) ──────────────────────────────
 
-  /// Which local export row shows inline transport (path key).
-  String? expandedLocalPath;
-
-  void toggleLocalExpanded(String path) {
-    expandedLocalPath = expandedLocalPath == path ? null : path;
-    notifyListeners();
-  }
-
-  void toggleFileExpanded(int fileId) {
-    if (selecting) {
-      toggleFileSelected(fileId);
-      return;
-    }
-    expandedFileId = expandedFileId == fileId ? null : fileId;
-    notifyListeners();
-  }
-
   String? localPathFor(int fileId) => localPathsByFileId[fileId];
 
   int? fileIdFromPath(String path) => _fileIdFromPath(path);
-
-  bool isFilePlaying(int fileId) => playingFileId == fileId && isPlaying;
-
-  bool isFileLoaded(int fileId) => playingFileId == fileId;
 
   /// Load local [path] and start playback. Tapping the same track pauses.
   ///
@@ -4292,9 +4398,6 @@ class RecorderController extends ChangeNotifier {
         return;
       }
 
-      // Keep the local row expanded so transport controls stay visible.
-      expandedLocalPath = path;
-
       // Same logical track (raw .opus or its .ogg sidecar).
       final logicalId = fileId ?? _fileIdFromPath(path);
       if (playingPath != null &&
@@ -4313,6 +4416,7 @@ class RecorderController extends ChangeNotifier {
         throw StateError('封装后的音频无效（${len}B）');
       }
 
+      await _backgroundPlayback.configureSession();
       await _player.stop();
       final durationFromFile = await _player.setFilePath(playPath);
       await _player.setSpeed(playbackSpeed);
@@ -4325,12 +4429,13 @@ class RecorderController extends ChangeNotifier {
         await Future<void>.delayed(const Duration(milliseconds: 80));
         duration = _player.duration ?? Duration.zero;
       }
-      await _player.play();
       final sec = duration.inMilliseconds / 1000.0;
       statusMessage = duration > Duration.zero
           ? '正在播放 · ${sec.toStringAsFixed(1)}s'
           : '正在播放 ${path.split('/').last}';
+      _syncBackgroundPlayback(playing: true, position: Duration.zero);
       notifyListeners();
+      await _player.play();
     } catch (e) {
       errorMessage = '无法播放录音，请重新下载后重试';
       statusMessage = '无法播放';
@@ -4338,34 +4443,55 @@ class RecorderController extends ChangeNotifier {
       playingFileId = null;
       isPlaying = false;
       duration = Duration.zero;
+      unawaited(_backgroundPlayback.clear());
       notifyListeners();
     }
   }
 
   int? _fileIdFromPath(String path) => ExportCatalog.fileIdFromPath(path);
 
-  Future<void> togglePlayPause() async {
-    if (playingPath == null) return;
+  Future<void> play() async {
+    if (playingPath == null || isPlaying) return;
     try {
-      if (isPlaying) {
-        await _player.pause();
-        _clearPlayingStatus();
-      } else {
-        // Restart if finished.
-        if (duration > Duration.zero &&
-            position >= duration - const Duration(milliseconds: 200)) {
-          await _player.seek(Duration.zero);
-        }
-        await _player.play();
-        final sec = duration.inMilliseconds / 1000.0;
-        statusMessage = duration > Duration.zero
-            ? '正在播放 · ${sec.toStringAsFixed(1)}s'
-            : '正在播放';
+      await _backgroundPlayback.configureSession();
+      // Restart if finished.
+      if (duration > Duration.zero &&
+          position >= duration - const Duration(milliseconds: 200)) {
+        await _player.seek(Duration.zero);
+        position = Duration.zero;
       }
+      final sec = duration.inMilliseconds / 1000.0;
+      statusMessage = duration > Duration.zero
+          ? '正在播放 · ${sec.toStringAsFixed(1)}s'
+          : '正在播放';
+      _syncBackgroundPlayback(playing: true);
+      notifyListeners();
+      await _player.play();
+    } catch (e) {
+      errorMessage = '无法控制播放，请重新打开录音';
+      notifyListeners();
+    }
+  }
+
+  Future<void> pause() async {
+    if (playingPath == null || !isPlaying) return;
+    try {
+      await _player.pause();
+      _clearPlayingStatus();
+      _syncBackgroundPlayback(playing: false);
       notifyListeners();
     } catch (e) {
       errorMessage = '无法控制播放，请重新打开录音';
       notifyListeners();
+    }
+  }
+
+  Future<void> togglePlayPause() async {
+    if (playingPath == null) return;
+    if (isPlaying) {
+      await pause();
+    } else {
+      await play();
     }
   }
 
@@ -4383,6 +4509,7 @@ class RecorderController extends ChangeNotifier {
     try {
       await _player.seek(target);
       position = target;
+      _syncBackgroundPlayback(position: target);
       notifyListeners();
     } catch (e) {
       errorMessage = '无法跳转，请重试';
@@ -4394,6 +4521,9 @@ class RecorderController extends ChangeNotifier {
     playbackSpeed = speed;
     try {
       await _player.setSpeed(speed);
+      if (playingPath != null) {
+        _syncBackgroundPlayback();
+      }
     } catch (e) {
       errorMessage = '无法更改播放速度，请重试';
     }
@@ -4410,6 +4540,7 @@ class RecorderController extends ChangeNotifier {
     position = Duration.zero;
     duration = Duration.zero;
     _clearPlayingStatus();
+    await _backgroundPlayback.clear();
     notifyListeners();
   }
 
@@ -4427,15 +4558,6 @@ class RecorderController extends ChangeNotifier {
     if (!connected && bound && !_explicitDisconnect && !_ble.isConnecting) {
       unawaited(startScan());
     }
-  }
-
-  Future<void> copyWifiCredentials() async {
-    final s = exportProgress.ssid;
-    final pw = exportProgress.password;
-    if (s == null || pw == null) return;
-    await Clipboard.setData(ClipboardData(text: 'SSID：$s\n密码：$pw'));
-    statusMessage = '凭证已复制';
-    notifyListeners();
   }
 
   void clearExportState() {
@@ -4750,6 +4872,8 @@ class RecorderController extends ChangeNotifier {
     unawaited(_sttStreamSub?.cancel());
     unawaited(_sttStream?.dispose());
     _opusPcm.dispose();
+    _backgroundPlayback.unbindHandlers();
+    unawaited(_backgroundPlayback.clear());
     unawaited(_player.dispose());
     unawaited(_realtime.dispose());
     _sonioxStt.dispose();
