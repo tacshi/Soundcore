@@ -499,6 +499,32 @@ class _DeviceFilesTab extends StatelessWidget {
     ).showSnackBar(SnackBar(content: Text('已删除 $deleted 个设备端录音')));
   }
 
+  Future<void> _deleteOne(
+    BuildContext context,
+    RecorderController controller,
+    OfflineFileEntry file,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('删除设备端录音？'),
+        content: const Text('将永久删除设备上的这条录音，此操作无法撤销。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('删除', style: TextStyle(color: AppColors.coral)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    await controller.deleteFile(file.fileId);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.watch<RecorderController>();
@@ -522,6 +548,16 @@ class _DeviceFilesTab extends StatelessWidget {
         !c.wifiExportStarting &&
         c.phase != AppPhase.connecting &&
         (c.phase != AppPhase.busy || c.bleDownloadActive);
+    // Device deletion yields a running auto-transfer inside the controller,
+    // so it stays available while auto-transfer (phase busy) is running —
+    // only a manual download, Wi-Fi session, or disconnect blocks it.
+    final canDeleteDevice =
+        c.connected &&
+        !c.isExporting &&
+        !c.needsWifiJoin &&
+        !c.isWifiExportSession &&
+        !c.wifiExportStarting &&
+        c.phase != AppPhase.connecting;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -560,7 +596,11 @@ class _DeviceFilesTab extends StatelessWidget {
                     selectedDownloadableCount == 0
                 ? null
                 : () => startWifiExport(context, c),
-            onDelete: busy || selectedLocked || c.selectedFileIds.isEmpty
+            onDelete:
+                !canDeleteDevice ||
+                    c.downloadingFileId != null ||
+                    selectedLocked ||
+                    c.selectedFileIds.isEmpty
                 ? null
                 : () => _deleteSelected(context, c),
           ),
@@ -646,9 +686,9 @@ class _DeviceFilesTab extends StatelessWidget {
                                 locked
                             ? null
                             : () => c.downloadFileOverBle(f),
-                        onDelete: busy || locked
+                        onDelete: !canDeleteDevice || locked
                             ? null
-                            : () => c.deleteFile(f.fileId),
+                            : () => _deleteOne(context, c, f),
                       );
                     },
                   ),
@@ -1530,9 +1570,11 @@ class _DeviceFileTile extends StatelessWidget {
                 IconButton(
                   tooltip: '在设备上删除',
                   onPressed: onDelete,
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.delete_outline_rounded,
-                    color: AppColors.coral,
+                    color: onDelete == null
+                        ? AppColors.textMuted
+                        : AppColors.coral,
                   ),
                 ),
               ],

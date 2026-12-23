@@ -14,6 +14,7 @@ import '../../state/recorder_controller.dart';
 import '../../theme/app_theme.dart';
 import '../widgets/inline_player.dart';
 import '../widgets/scan_sheet.dart';
+import 'audio_clip_editor_screen.dart';
 import 'files_screen.dart';
 
 class RecordingDetailScreen extends StatefulWidget {
@@ -81,6 +82,31 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
     } catch (error) {
       _notice('无法保存，请重试');
     }
+  }
+
+  Future<void> _openClipEditor(RecordingViewData recording) async {
+    final path = recording.path;
+    if (path == null || recording.audioLocked) return;
+    if (path.endsWith('.opus.bin')) {
+      _notice('这是加密的原始文件，下载解密后的录音才能剪辑');
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        // Naming/arguments let the shell treat the editor as part of the
+        // source recording's route: the compact player stays hidden and its
+        // tap cannot pop back past the editor, discarding the selection.
+        settings: RouteSettings(
+          name: 'clip/${recording.reference.key}',
+          arguments: recording.reference,
+        ),
+        builder: (_) => AudioClipEditorScreen(
+          path: path,
+          fileId: recording.reference.fileId,
+          title: recording.title,
+        ),
+      ),
+    );
   }
 
   Future<void> _rename(RecordingViewData recording) async {
@@ -343,6 +369,8 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
             tooltip: '更多操作',
             onSelected: (action) {
               switch (action) {
+                case 'clip':
+                  _openClipEditor(recording);
                 case 'rename':
                   _rename(recording);
                 case 'save':
@@ -354,6 +382,11 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
               }
             },
             itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'clip',
+                enabled: fileReady && !recording.path!.endsWith('.opus.bin'),
+                child: const Text('剪辑录音'),
+              ),
               PopupMenuItem(
                 value: 'rename',
                 enabled: fileReady,
@@ -568,6 +601,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
                       child: InlinePlayer(
                         path: recording.path!,
                         fileId: recording.reference.fileId,
+                        onClip: () => _openClipEditor(recording),
                       ),
                     ),
                   ),

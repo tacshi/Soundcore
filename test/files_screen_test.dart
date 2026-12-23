@@ -117,6 +117,42 @@ void main() {
   );
 
   testWidgets(
+    'device delete stays available during auto transfer and confirms first',
+    (tester) async {
+      final c = _AutoTransferController();
+      addTearDown(c.dispose);
+      await pumpFiles(tester, c);
+      await tester.tap(find.text('设备端 (2)'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(find.byTooltip('正在下载'), findsOneWidget);
+
+      final deletes = find.byWidgetPredicate(
+        (widget) => widget is IconButton && widget.tooltip == '在设备上删除',
+      );
+      expect(deletes, findsNWidgets(2));
+      expect(
+        tester
+            .widgetList<IconButton>(deletes)
+            .every((b) => b.onPressed != null),
+        isTrue,
+      );
+
+      await tester.tap(deletes.first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('删除设备端录音？'), findsOneWidget);
+      expect(c.deletedIds, isEmpty);
+
+      await tester.tap(find.text('删除'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(c.deletedIds, [103]);
+    },
+  );
+
+  testWidgets(
     'detail download shows progress, offers Wi-Fi transfer, and enables sharing while backlog continues',
     (tester) async {
       final c = _AutoTransferController();
@@ -420,6 +456,12 @@ class _AutoTransferController extends RecorderController {
   int wifiExportCalls = 0;
   List<int>? lastWifiTargetIds;
   String? wifiError;
+  final deletedIds = <int>[];
+
+  @override
+  Future<void> deleteFile(int fileId) async {
+    deletedIds.add(fileId);
+  }
 
   @override
   bool get autoTransferActive => true;

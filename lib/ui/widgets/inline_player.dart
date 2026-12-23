@@ -7,10 +7,13 @@ import '../../theme/app_theme.dart';
 
 /// Compact play controls for a **local** exported file.
 class InlinePlayer extends StatefulWidget {
-  const InlinePlayer({super.key, required this.path, this.fileId});
+  const InlinePlayer({super.key, required this.path, this.fileId, this.onClip});
 
   final String path;
   final int? fileId;
+
+  /// Opens the clip editor. When null the clip button is hidden.
+  final VoidCallback? onClip;
 
   @override
   State<InlinePlayer> createState() => _InlinePlayerState();
@@ -181,6 +184,22 @@ class _InlinePlayerState extends State<InlinePlayer> {
                 ),
               ),
             ),
+            if (widget.onClip != null) ...[
+              OutlinedButton.icon(
+                key: const ValueKey('inline-player-clip'),
+                onPressed: widget.onClip,
+                icon: const Icon(Icons.content_cut_rounded, size: 18),
+                label: const Text('剪辑'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(72, 48),
+                  foregroundColor: AppColors.accent,
+                  side: const BorderSide(color: AppColors.border),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+              ),
+            ],
             Row(
               mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
