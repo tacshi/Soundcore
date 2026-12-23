@@ -46,19 +46,26 @@ class _AppShellState extends State<AppShell> {
     final navigator = _navigator.currentState;
     if (navigator == null) return;
     if (_sameRecording(_routes.visibleReference, reference)) return;
-    final existing = _routes.routes
-        .where(
-          (route) =>
-              route.settings.arguments is RecordingReference &&
-              _sameRecording(
-                route.settings.arguments as RecordingReference,
-                reference,
-              ),
-        )
-        .firstOrNull;
+    final existingIndex = _routes.routes.indexWhere(
+      (route) =>
+          route.settings.arguments is RecordingReference &&
+          _sameRecording(
+            route.settings.arguments as RecordingReference,
+            reference,
+          ),
+    );
+    final existing = existingIndex >= 0 ? _routes.routes[existingIndex] : null;
     if (existing != null) {
-      navigator.popUntil((route) => route == existing);
-      return;
+      // Never pop back past a clip editor sitting above the existing route:
+      // push the target on top instead so the editor (and its selection)
+      // survives underneath.
+      final editorAbove = _routes.routes
+          .sublist(existingIndex + 1)
+          .any((route) => route.settings.name?.startsWith('clip/') ?? false);
+      if (!editorAbove) {
+        navigator.popUntil((route) => route == existing);
+        return;
+      }
     }
     final controller = context.read<RecorderController>();
     final data = controller.recordingView(reference);

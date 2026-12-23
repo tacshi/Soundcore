@@ -15,6 +15,7 @@ import '../ai/soniox_languages.dart';
 import '../ai/stt_types.dart';
 import '../ai/apple_speech.dart';
 import '../ai/speech_provider.dart';
+import '../audio/audio_clip_service.dart';
 import '../audio/audio_duration.dart';
 import '../audio/ogg_opus.dart';
 import '../audio/opus_pcm_decoder.dart';
@@ -34,10 +35,12 @@ import '../wifi/wifi_export_service.dart';
 import 'app_settings_store.dart';
 import 'device_store.dart';
 import 'export_catalog.dart';
+import 'local_deletion_store.dart';
 import 'transcript_store.dart';
 import 'recording.dart';
 import 'moss_jobs.dart';
 
+export '../audio/audio_clip_service.dart' show AudioClipResult, SavedAudioClip;
 export 'device_store.dart' show DeviceAuthCredentials;
 export '../crypto/btsnoop_parser.dart' show ExtractedBindingCredentials;
 export 'recording.dart';
@@ -240,6 +243,7 @@ class RecorderController extends ChangeNotifier {
     if (loadPersistedState) {
       unawaited(_settingsLoaded);
       unawaited(_loadLocalExports());
+      _deletionsLoaded = _loadPersistedDeletions();
       _transcriptsLoaded = _loadPersistedTranscripts();
       unawaited(
         Future.wait([
@@ -954,6 +958,18 @@ class RecorderController extends ChangeNotifier {
       }
     }
     notifyListeners();
+  }
+
+  Future<void> _loadPersistedDeletions() async {
+    final saved = await LocalDeletionStore.load();
+    if (_disposed) return;
+    locallyDeletedFileIds.addAll(saved);
+    notifyListeners();
+  }
+
+  Future<void> _persistLocalDeletions() async {
+    await _deletionsLoaded;
+    await LocalDeletionStore.save(locallyDeletedFileIds);
   }
 
   Future<void> _persistTranscripts({bool strict = false}) async {
@@ -2447,6 +2463,14 @@ class RecorderController extends ChangeNotifier {
   final Map<int, Map<String, String>> speakerAliasesByFileId = {};
   Future<void> _transcriptsLoaded = Future<void>.value();
 
+  /// Device file ids deleted from local storage. Auto-transfer skips these
+  /// so a local delete is not silently undone by re-downloading from the
+  /// device; an explicit manual download removes the tombstone again.
+  final Set<int> locallyDeletedFileIds = {};
+  Future<void> _deletionsLoaded = Future<void>.value();
+
+  bool isLocallyDeleted(int fileId) => locallyDeletedFileIds.contains(fileId);
+
   String? playingPath;
 
   /// File id of the currently loaded local track (if parseable from path).
@@ -3474,9 +3498,16 @@ class RecorderController extends ChangeNotifier {
     var exported = 0;
     final failed = <int>[];
     try {
+      await _deletionsLoaded;
       await _loadLocalExports(notify: false);
       final completeIds = await _completeLocalExportIds(files);
-      final missing = ExportCatalog.unexportedNewestFirst(files, completeIds);
+      // Locally deleted recordings are intentionally absent locally; never
+      // auto-transfer them back. Manual downloads still work and clear the
+      // tombstone when the file registers again.
+      final missing = ExportCatalog.unexportedNewestFirst(files, {
+        ...completeIds,
+        ...locallyDeletedFileIds,
+      });
       if (_shouldYieldAutoTransfer) return;
       if (missing.isEmpty) {
         statusMessage = '已导出录音已是最新';
@@ -3491,9 +3522,12 @@ class RecorderController extends ChangeNotifier {
         if (_shouldYieldAutoTransfer) break;
         _autoDownloadingFileId = file.fileId;
         String progressMessage([String progress = '']) {
-          final deviceIds = files.map((file) => file.fileId).toSet();
-          final completed = deviceIds.intersection(completeIds).length;
-          return '自动传输 $completed/${deviceIds.length}$progress · ${file.title}';
+          final eligibleIds = files
+              .map((file) => file.fileId)
+              .where((id) => !locallyDeletedFileIds.contains(id))
+              .toSet();
+          final completed = eligibleIds.intersection(completeIds).length;
+          return '自动传输 $completed/${eligibleIds.length}$progress · ${file.title}';
         }
 
         var lastProgressAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -3829,6 +3863,7 @@ class RecorderController extends ChangeNotifier {
   ) async {
     final selected = paths.toSet();
     final removed = <String>{};
+    final newlyDeletedIds = <int>{};
     var deleted = 0;
     final failed = <String>[];
 
@@ -3848,6 +3883,11 @@ class RecorderController extends ChangeNotifier {
         if (_fileJobKey == _recordingKey(path: path)) {
           throw StateError('处理完成后再删除');
         }
+        // Clips carry their own synthetic ids and a `.clip.json` sidecar;
+        // only real device recordings get a do-not-auto-transfer tombstone.
+        final isClip =
+            id != null &&
+            await File(p.join(p.dirname(path), '$id.clip.json')).exists();
         if (playingPath == path || (id != null && playingFileId == id)) {
           await stopPlayback();
         }
@@ -3867,6 +3907,16 @@ class RecorderController extends ChangeNotifier {
           }
           transcriptsByFileId.remove(id);
           speakerAliasesByFileId.remove(id);
+          // A clip's sidecar shares its own (synthetic) id; deleting any
+          // recording also clears a same-id clip sidecar if one exists.
+          final clipSidecar = File(p.join(p.dirname(path), '$id.clip.json'));
+          try {
+            if (await clipSidecar.exists()) await clipSidecar.delete();
+          } on FileSystemException catch (error) {
+            debugPrint(
+              '[Exports] Could not remove clip sidecar for $id: $error',
+            );
+          }
         }
         final key = _recordingKey(path: path);
         await _mossJobs.discard(key);
@@ -3879,6 +3929,7 @@ class RecorderController extends ChangeNotifier {
         );
         removed.add(path);
         deleted++;
+        if (id != null && !isClip) newlyDeletedIds.add(id);
       } catch (error) {
         failed.add('${p.basename(path)}：无法删除，请稍后重试');
       }
@@ -3892,6 +3943,10 @@ class RecorderController extends ChangeNotifier {
     });
     _registerExportedPaths(exportedPaths);
     await _persistTranscripts();
+    if (newlyDeletedIds.isNotEmpty) {
+      locallyDeletedFileIds.addAll(newlyDeletedIds);
+      await _persistLocalDeletions();
+    }
     statusMessage = failed.isEmpty
         ? '已删除 $deleted 个本地录音'
         : '已删除 $deleted 个录音，${failed.length} 个失败';
@@ -3953,6 +4008,17 @@ class RecorderController extends ChangeNotifier {
   }
 
   void _registerExportedPaths(Iterable<String> paths) {
+    // A recording that is present locally again (manual download, Wi-Fi
+    // export, …) is no longer tombstoned against auto-transfer.
+    final presentIds = paths
+        .map(ExportCatalog.fileIdFromPath)
+        .whereType<int>()
+        .toSet();
+    if (presentIds.isNotEmpty &&
+        locallyDeletedFileIds.intersection(presentIds).isNotEmpty) {
+      locallyDeletedFileIds.removeWhere(presentIds.contains);
+      unawaited(_persistLocalDeletions());
+    }
     exportedPaths = ExportCatalog.newestPathsFirst([
       ...exportedPaths,
       ...paths,
@@ -4023,21 +4089,73 @@ class RecorderController extends ChangeNotifier {
     }
   }
 
+  /// Deletes one recording on the device. Yields any running auto-transfer
+  /// first so the delete command never races a pull, refuses while a manual
+  /// download owns the puller, and removes the row immediately (the delete
+  /// ack handler then refreshes the authoritative device list).
   Future<void> deleteFile(int fileId) async {
+    if (!connected || !_ble.isConnected) {
+      errorMessage = '请先通过 BLE 连接';
+      notifyListeners();
+      return;
+    }
     if (_isRecordingAudioLocked(fileId, localPathFor(fileId))) {
       errorMessage = '录音保存后再删除';
       notifyListeners();
       return;
     }
-    await _send(DeviceCommands.deleteFile(fileId), label: '正在删除文件…');
+    if (downloadingFileId != null) {
+      errorMessage = '正在下载录音，下载完成后再删除';
+      notifyListeners();
+      return;
+    }
+    await _yieldAutoTransfer();
+    if (_disposed ||
+        _wifiExportStarting ||
+        isWifiExportSession ||
+        !connected ||
+        !_ble.isConnected) {
+      return;
+    }
+    if (downloadingFileId != null) {
+      errorMessage = '正在下载录音，下载完成后再删除';
+      notifyListeners();
+      return;
+    }
+    final sent = await _sendChecked(
+      DeviceCommands.deleteFile(fileId),
+      label: '正在删除文件…',
+    );
+    if (!sent) {
+      errorMessage = '删除失败，请检查连接后重试';
+      notifyListeners();
+      return;
+    }
+    files.removeWhere((file) => file.fileId == fileId);
+    selectedFileIds.remove(fileId);
+    if (locallyDeletedFileIds.remove(fileId)) {
+      unawaited(_persistLocalDeletions());
+    }
+    statusMessage = '文件已删除';
+    errorMessage = null;
+    notifyListeners();
   }
 
   Future<int> deleteSelectedDeviceFiles() async {
     if (!_ble.isConnected || selectedFileIds.isEmpty) return 0;
+    if (downloadingFileId != null) {
+      errorMessage = '正在下载录音，下载完成后再删除';
+      notifyListeners();
+      return 0;
+    }
     final ids = selectedFileIds
         .where((id) => !_isRecordingAudioLocked(id, localPathFor(id)))
         .toList();
     if (ids.isEmpty) return 0;
+    await _yieldAutoTransfer();
+    if (_disposed || !_ble.isConnected || downloadingFileId != null) {
+      return 0;
+    }
     phase = AppPhase.busy;
     errorMessage = null;
     var deleted = 0;
@@ -4051,6 +4169,10 @@ class RecorderController extends ChangeNotifier {
         await Future<void>.delayed(const Duration(milliseconds: 150));
       }
       files.removeWhere((file) => ids.contains(file.fileId));
+      if (locallyDeletedFileIds.intersection(ids.toSet()).isNotEmpty) {
+        locallyDeletedFileIds.removeAll(ids.toSet());
+        unawaited(_persistLocalDeletions());
+      }
       selectedFileIds.clear();
       selecting = false;
       statusMessage = '已删除 $deleted 个设备端录音';
@@ -4383,6 +4505,46 @@ class RecorderController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    // Same logical track (raw .opus or its .ogg sidecar).
+    final logicalId = fileId ?? _fileIdFromPath(path);
+    if (playingPath != null &&
+        (playingPath == path ||
+            playingFileId == logicalId && logicalId != null)) {
+      await togglePlayPause();
+      return;
+    }
+    await _loadTrack(path, logicalId, autoplay: true);
+  }
+
+  /// Load local [path] without starting playback (clip editor audition).
+  /// Keeps the already-loaded track, including its position, untouched.
+  Future<void> prepareExported(String path, {int? fileId}) async {
+    if (_isRecordingAudioLocked(fileId ?? fileIdFromPath(path), path)) {
+      errorMessage = '录音保存后即可播放';
+      notifyListeners();
+      return;
+    }
+    final logicalId = fileId ?? _fileIdFromPath(path);
+    if (playingPath != null &&
+        (playingPath == path ||
+            playingFileId == logicalId && logicalId != null)) {
+      return;
+    }
+    await _loadTrack(path, logicalId, autoplay: false);
+  }
+
+  bool isTrackLoaded(String path, int? fileId) {
+    final logicalId = fileId ?? _fileIdFromPath(path);
+    return playingPath != null &&
+        (playingPath == path ||
+            playingFileId == logicalId && logicalId != null);
+  }
+
+  Future<void> _loadTrack(
+    String path,
+    int? logicalId, {
+    required bool autoplay,
+  }) async {
     try {
       final file = File(path);
       if (!await file.exists()) {
@@ -4398,16 +4560,8 @@ class RecorderController extends ChangeNotifier {
         return;
       }
 
-      // Same logical track (raw .opus or its .ogg sidecar).
-      final logicalId = fileId ?? _fileIdFromPath(path);
-      if (playingPath != null &&
-          (playingPath == path ||
-              playingFileId == logicalId && logicalId != null)) {
-        await togglePlayPause();
-        return;
-      }
       errorMessage = null;
-      statusMessage = '正在准备播放 ${path.split('/').last}…';
+      statusMessage = autoplay ? '正在准备播放 ${path.split('/').last}…' : null;
       notifyListeners();
 
       final playPath = await OggOpus.ensurePlayable(path);
@@ -4423,6 +4577,7 @@ class RecorderController extends ChangeNotifier {
       playingPath = path; // keep UI key on original export path
       playingFileId = logicalId;
       position = Duration.zero;
+      isPlaying = false;
       duration = durationFromFile ?? _player.duration ?? Duration.zero;
       // Duration may arrive async on some platforms.
       if (duration <= Duration.zero) {
@@ -4430,12 +4585,14 @@ class RecorderController extends ChangeNotifier {
         duration = _player.duration ?? Duration.zero;
       }
       final sec = duration.inMilliseconds / 1000.0;
-      statusMessage = duration > Duration.zero
-          ? '正在播放 · ${sec.toStringAsFixed(1)}s'
-          : '正在播放 ${path.split('/').last}';
-      _syncBackgroundPlayback(playing: true, position: Duration.zero);
+      statusMessage = autoplay
+          ? (duration > Duration.zero
+                ? '正在播放 · ${sec.toStringAsFixed(1)}s'
+                : '正在播放 ${path.split('/').last}')
+          : null;
+      _syncBackgroundPlayback(playing: autoplay, position: Duration.zero);
       notifyListeners();
-      await _player.play();
+      if (autoplay) await _player.play();
     } catch (e) {
       errorMessage = '无法播放录音，请重新下载后重试';
       statusMessage = '无法播放';
@@ -4446,6 +4603,71 @@ class RecorderController extends ChangeNotifier {
       unawaited(_backgroundPlayback.clear());
       notifyListeners();
     }
+  }
+
+  /// Trims [sourcePath] to [start]–[end] and saves the clip as a new local
+  /// recording next to the original, which is left untouched. The returned
+  /// clip is registered in the local catalog so it appears in the recordings
+  /// list immediately.
+  Future<AudioClipResult> createClip({
+    required String sourcePath,
+    int? sourceFileId,
+    required Duration start,
+    required Duration end,
+  }) async {
+    _requireFinishedRecording(sourcePath);
+    if (_fileJobKey == _recordingKey(path: sourcePath)) {
+      throw StateError('处理完成后再剪辑');
+    }
+    final label = ExportCatalog.editableLabelFromPath(sourcePath);
+    final result = await AudioClipService.createClip(
+      sourcePath: sourcePath,
+      start: start,
+      end: end,
+      sourceFileId: sourceFileId ?? fileIdFromPath(sourcePath),
+      sourceLabel: label.isNotEmpty
+          ? label
+          : recordingView(
+              RecordingReference(
+                fileId: sourceFileId ?? fileIdFromPath(sourcePath),
+                path: sourcePath,
+              ),
+            ).title,
+    );
+    var saved = result;
+    if (result.path.endsWith('.opus')) {
+      // Raw Opus fallback: convert to the standard WAV form immediately so
+      // the clip behaves exactly like other completed exports.
+      final conversionFailures = <String>[];
+      final wavPath = await _convertExportToWav(
+        result.path,
+        register: false,
+        conversionFailures: conversionFailures,
+      );
+      if (wavPath.endsWith('.wav')) {
+        saved = AudioClipResult(
+          path: wavPath,
+          clipId: result.clipId,
+          start: result.start,
+          end: result.end,
+        );
+      }
+    }
+    _registerExportedPaths([saved.path]);
+    _localDurations[saved.path] = saved.duration;
+    statusMessage = '片段已保存 · ${saved.duration.inMilliseconds / 1000} 秒';
+    errorMessage = null;
+    notifyListeners();
+    return saved;
+  }
+
+  /// Clips previously saved from [sourcePath], newest first.
+  Future<List<SavedAudioClip>> clipsForPath(String sourcePath) {
+    return AudioClipService.listClips(
+      directory: Directory(p.dirname(sourcePath)),
+      sourceFileId: fileIdFromPath(sourcePath),
+      sourcePath: sourcePath,
+    );
   }
 
   int? _fileIdFromPath(String path) => ExportCatalog.fileIdFromPath(path);

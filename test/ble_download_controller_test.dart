@@ -53,6 +53,23 @@ void main() {
     await directory.delete(recursive: true);
   });
 
+  Future<Directory> tombstone101() async {
+    final exports = await Directory(
+      '${directory.path}/AnkerRecorder/exports',
+    ).create(recursive: true);
+    await File('${exports.path}/101.wav').writeAsBytes(List.filled(200, 0));
+    await controller.listFiles();
+    ble.filePage([101]);
+    await _until(() => controller.localPathFor(101) != null);
+    final result = await controller.deleteLocalExports([
+      '${exports.path}/101.wav',
+    ]);
+    expect(result.failed, isEmpty);
+    expect(controller.localPathFor(101), isNull);
+    expect(controller.locallyDeletedFileIds, contains(101));
+    return exports;
+  }
+
   Future<void> startBacklog() async {
     final exports = await Directory(
       '${directory.path}/AnkerRecorder/exports',
@@ -148,6 +165,37 @@ void main() {
     expect(ble.downloads, isEmpty);
   });
 
+  test('locally deleted recordings are not auto-transferred again', () async {
+    await tombstone101();
+    await controller.listFiles();
+    ble.filePage([101]);
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    expect(ble.downloads, isEmpty);
+    expect(controller.localPathFor(101), isNull);
+  });
+
+  test('manual download clears the local deletion tombstone', () async {
+    await tombstone101();
+    final file = controller.files.singleWhere((f) => f.fileId == 101);
+    final work = controller.downloadFileOverBle(file);
+    await _until(() => ble.downloads.contains(101));
+    ble.finish();
+    await work;
+    expect(controller.localPathFor(101), isNotNull);
+    expect(controller.locallyDeletedFileIds, isNot(contains(101)));
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    expect(ble.downloads, [101]);
+  });
+
+  test('device delete yields auto-transfer and removes the row', () async {
+    await startBacklog();
+    expect(controller.autoTransferActive, isTrue);
+    await controller.deleteFile(103);
+    expect(ble.deletes, [103]);
+    expect(controller.files.map((f) => f.fileId), isNot(contains(103)));
+    expect(controller.autoTransferActive, isFalse);
+  });
+
   test('refused file list reports an error and keeps the known list', () async {
     controller.autoRealtime = false;
     await controller.listFiles();
@@ -217,6 +265,7 @@ Future<void> _until(bool Function() ready) async {
 class _Ble extends BleService {
   final _packets = StreamController<DecodedPacket>.broadcast();
   final downloads = <int>[];
+  final deletes = <int>[];
   final failDownloads = <int>{};
   int wifiConfigRequests = 0;
 
@@ -279,7 +328,20 @@ class _Ble extends BleService {
   bool get isConnected => true;
   @override
   Future<void> writeCommand(List<int> frame) async {
-    if (frame[5] == 0x1A && frame[6] == 0x07) {
+    if (frame[5] == 0x1A && frame[6] == 0x10) {
+      // Delete payload is a bare u32 file id right after the 9-byte header.
+      final id = readU32Le(Uint8List.fromList(frame), 9);
+      deletes.add(id);
+      _packets.add(
+        DecodedPacket(
+          raw: Uint8List(0),
+          statusByte: 1,
+          cmdType: 0x1A,
+          cmdId: 0x10,
+          payload: Uint8List.fromList(const [1]),
+        ),
+      );
+    } else if (frame[5] == 0x1A && frame[6] == 0x07) {
       final id = readU32Le(Uint8List.fromList(frame), 13);
       downloads.add(id);
       if (failDownloads.contains(id)) throw StateError('BLE request failed');
