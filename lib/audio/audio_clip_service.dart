@@ -9,13 +9,35 @@ import 'audio_duration.dart';
 import 'ogg_opus.dart';
 import 'opus_pcm_decoder.dart';
 
-/// A saved clip created by [AudioClipService.createClip].
+/// One contiguous kept interval inside a source recording.
+class AudioClipRange {
+  const AudioClipRange({required this.start, required this.end});
+
+  final Duration start;
+  final Duration end;
+
+  Duration get duration => end - start;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AudioClipRange && start == other.start && end == other.end;
+
+  @override
+  int get hashCode => Object.hash(start, end);
+
+  @override
+  String toString() => 'AudioClipRange($start, $end)';
+}
+
+/// A saved clip created by [AudioClipService.createClip] or
+/// [AudioClipService.createClipFromRanges].
 class AudioClipResult {
   const AudioClipResult({
     required this.path,
     required this.clipId,
     required this.start,
     required this.end,
+    this.ranges = const [],
   });
 
   final String path;
@@ -27,8 +49,11 @@ class AudioClipResult {
   final int clipId;
   final Duration start;
   final Duration end;
+  final List<AudioClipRange> ranges;
 
-  Duration get duration => end - start;
+  Duration get duration => ranges.isEmpty
+      ? end - start
+      : ranges.fold(Duration.zero, (sum, range) => sum + range.duration);
 }
 
 /// Metadata for a clip found next to its source recording.
@@ -40,6 +65,8 @@ class SavedAudioClip {
     required this.endMs,
     required this.label,
     required this.createdAtMs,
+    this.durationMs,
+    this.segmentCount = 1,
   });
 
   final String path;
@@ -48,10 +75,13 @@ class SavedAudioClip {
   final int endMs;
   final String label;
   final int createdAtMs;
+  final int? durationMs;
+  final int segmentCount;
 
   Duration get start => Duration(milliseconds: startMs);
   Duration get end => Duration(milliseconds: endMs);
-  Duration get duration => end - start;
+  Duration get duration =>
+      Duration(milliseconds: durationMs ?? (endMs - startMs));
 }
 
 typedef OpusDecoderFactory = OpusPcmDecoder Function(int sampleRate);
@@ -85,6 +115,24 @@ class AudioClipService {
     String? sourceLabel,
     Directory? outputDirectory,
     OpusDecoderFactory? decoderFactory,
+  }) => createClipFromRanges(
+    sourcePath: sourcePath,
+    ranges: [AudioClipRange(start: start, end: end)],
+    sourceFileId: sourceFileId,
+    sourceLabel: sourceLabel,
+    outputDirectory: outputDirectory,
+    decoderFactory: decoderFactory,
+  );
+
+  /// Creates a clip by keeping and seamlessly splicing one or more [ranges]
+  /// from [sourcePath].
+  static Future<AudioClipResult> createClipFromRanges({
+    required String sourcePath,
+    required List<AudioClipRange> ranges,
+    int? sourceFileId,
+    String? sourceLabel,
+    Directory? outputDirectory,
+    OpusDecoderFactory? decoderFactory,
   }) async {
     if (sourcePath.endsWith('.opus.bin')) {
       throw StateError('这是加密的原始文件，下载解密后的录音才能剪辑');
@@ -97,45 +145,48 @@ class AudioClipService {
     if (total == null || total <= Duration.zero) {
       throw StateError('无法读取录音时长，请重新下载后重试');
     }
-    final range = _validatedRange(start, end, total);
+    final normalized = _validatedRanges(ranges, total);
 
     final directory = outputDirectory ?? Directory(p.dirname(sourcePath));
     await directory.create(recursive: true);
     final clipId = await _unusedClipId(directory);
-    final label = clipLabel(sourceLabel, range.start, range.end);
+    final label = normalized.length == 1
+        ? clipLabel(sourceLabel, normalized.single.start, normalized.single.end)
+        : multiRangeClipLabel(sourceLabel, normalized);
     final stem = '${clipId}_$label';
 
     final prefix = await _readPrefix(source);
     final String outputPath;
-    final Duration actualStart;
-    final Duration actualEnd;
+    final List<AudioClipRange> actualRanges;
     if (OggOpus.isWav(prefix)) {
-      final trimmed = await _trimWav(source, '$stem.wav', range, directory);
-      outputPath = trimmed.path;
-      actualStart = trimmed.start;
-      actualEnd = trimmed.end;
-    } else if (OggOpus.isOgg(prefix)) {
-      final trimmed = await _trimOggToWav(
+      final trimmed = await _trimWavRanges(
         source,
         '$stem.wav',
-        range,
+        normalized,
+        directory,
+      );
+      outputPath = trimmed.path;
+      actualRanges = trimmed.ranges;
+    } else if (OggOpus.isOgg(prefix)) {
+      final trimmed = await _trimOggRangesToWav(
+        source,
+        '$stem.wav',
+        normalized,
         directory,
         decoderFactory,
       );
       outputPath = trimmed.path;
-      actualStart = trimmed.start;
-      actualEnd = trimmed.end;
+      actualRanges = trimmed.ranges;
     } else {
-      final trimmed = await _trimRawOpus(
+      final trimmed = await _trimRawOpusRanges(
         source,
         stem,
-        range,
+        normalized,
         directory,
         decoderFactory,
       );
       outputPath = trimmed.path;
-      actualStart = trimmed.start;
-      actualEnd = trimmed.end;
+      actualRanges = trimmed.ranges;
     }
 
     await _writeSidecar(
@@ -144,14 +195,15 @@ class AudioClipService {
       sourceFileId: sourceFileId,
       sourcePath: sourcePath,
       sourceLabel: sourceLabel,
-      start: actualStart,
-      end: actualEnd,
+      label: label,
+      ranges: actualRanges,
     );
     return AudioClipResult(
       path: outputPath,
       clipId: clipId,
-      start: actualStart,
-      end: actualEnd,
+      start: actualRanges.first.start,
+      end: actualRanges.last.end,
+      ranges: actualRanges,
     );
   }
 
@@ -286,6 +338,8 @@ class AudioClipService {
       final filenameLabel = stem.startsWith(prefix)
           ? stem.substring(prefix.length)
           : '';
+      final segments = meta['segments'];
+      final durationMs = meta['durationMs'] as int?;
       clips.add(
         SavedAudioClip(
           path: p.join(directory.path, audioName),
@@ -296,6 +350,10 @@ class AudioClipService {
               ? filenameLabel
               : (meta['label'] as String?) ?? audioName,
           createdAtMs: (meta['createdAtMs'] as int?) ?? clipId * 1000,
+          durationMs: durationMs,
+          segmentCount: segments is List && segments.isNotEmpty
+              ? segments.length
+              : 1,
         ),
       );
     }
@@ -328,11 +386,27 @@ class AudioClipService {
   /// suffix) comfortably below the 255-byte filesystem limit even for long
   /// multi-byte titles.
   static String clipLabel(String? sourceLabel, Duration start, Duration end) {
+    final range = '${clipStamp(start)}-${clipStamp(end)}';
+    return _budgetedLabel(sourceLabel, '片段_$range');
+  }
+
+  /// Human-readable name for a multi-segment clip, e.g. `访谈_片段_2段_02m49s`.
+  static String multiRangeClipLabel(
+    String? sourceLabel,
+    List<AudioClipRange> ranges,
+  ) {
+    final total = ranges.fold(Duration.zero, (sum, r) => sum + r.duration);
+    return _budgetedLabel(
+      sourceLabel,
+      '片段_${ranges.length}段_${clipStamp(total)}',
+    );
+  }
+
+  static String _budgetedLabel(String? sourceLabel, String suffix) {
     final clean = (sourceLabel ?? '')
         .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_')
         .trim();
-    final range = '${clipStamp(start)}-${clipStamp(end)}';
-    final tail = clean.isEmpty ? '片段_$range' : '_片段_$range';
+    final tail = clean.isEmpty ? suffix : '_$suffix';
     const maxLabelBytes = 200;
     final headBudget = maxLabelBytes - utf8.encode(tail).length;
     if (clean.isEmpty || headBudget <= 0) return tail;
@@ -406,28 +480,45 @@ class AudioClipService {
   static OpusPcmDecoder _defaultDecoder(int sampleRate) =>
       OpusPcmDecoder(outputSampleRate: sampleRate);
 
-  static ({Duration start, Duration end}) _validatedRange(
-    Duration start,
-    Duration end,
+  static List<AudioClipRange> _validatedRanges(
+    List<AudioClipRange> ranges,
     Duration total,
   ) {
-    var actualStart = start;
-    var actualEnd = end;
-    if (actualStart < Duration.zero) actualStart = Duration.zero;
-    if (actualEnd > total) {
-      if (actualEnd - total <= const Duration(milliseconds: 50)) {
-        actualEnd = total;
+    if (ranges.isEmpty) throw StateError('至少保留一个片段');
+    final sorted = List<AudioClipRange>.from(ranges)
+      ..sort((a, b) => a.start.compareTo(b.start));
+    final merged = <AudioClipRange>[];
+    for (final range in sorted) {
+      var actualStart = range.start;
+      var actualEnd = range.end;
+      if (actualStart < Duration.zero) actualStart = Duration.zero;
+      if (actualEnd > total) {
+        if (actualEnd - total <= const Duration(milliseconds: 50)) {
+          actualEnd = total;
+        } else {
+          throw StateError('结束位置超过了录音时长');
+        }
+      }
+      if (actualEnd <= actualStart) {
+        throw StateError('结束位置必须晚于开始位置');
+      }
+      if (merged.isNotEmpty && actualStart <= merged.last.end) {
+        final last = merged.removeLast();
+        merged.add(
+          AudioClipRange(
+            start: last.start,
+            end: actualEnd > last.end ? actualEnd : last.end,
+          ),
+        );
       } else {
-        throw StateError('结束位置超过了录音时长');
+        merged.add(AudioClipRange(start: actualStart, end: actualEnd));
       }
     }
-    if (actualEnd <= actualStart) {
-      throw StateError('结束位置必须晚于开始位置');
-    }
-    if (actualEnd - actualStart < minimumClip) {
+    final combined = merged.fold(Duration.zero, (sum, r) => sum + r.duration);
+    if (combined < minimumClip) {
       throw StateError('片段至少需要 1 秒');
     }
-    return (start: actualStart, end: actualEnd);
+    return merged;
   }
 
   static Future<int> _unusedClipId(Directory directory) async {
@@ -465,9 +556,13 @@ class AudioClipService {
     required int? sourceFileId,
     required String sourcePath,
     required String? sourceLabel,
-    required Duration start,
-    required Duration end,
+    required String label,
+    required List<AudioClipRange> ranges,
   }) async {
+    final totalDuration = ranges.fold(
+      Duration.zero,
+      (sum, range) => sum + range.duration,
+    );
     try {
       await File(p.join(directory.path, '$clipId.clip.json')).writeAsString(
         jsonEncode({
@@ -475,9 +570,18 @@ class AudioClipService {
           'sourceFileId': sourceFileId,
           'sourcePath': p.basename(sourcePath),
           'sourceLabel': sourceLabel,
-          'label': clipLabel(sourceLabel, start, end),
-          'startMs': start.inMilliseconds,
-          'endMs': end.inMilliseconds,
+          'label': label,
+          'startMs': ranges.first.start.inMilliseconds,
+          'endMs': ranges.last.end.inMilliseconds,
+          'durationMs': totalDuration.inMilliseconds,
+          if (ranges.length > 1)
+            'segments': [
+              for (final range in ranges)
+                {
+                  'startMs': range.start.inMilliseconds,
+                  'endMs': range.end.inMilliseconds,
+                },
+            ],
           'createdAtMs': DateTime.now().millisecondsSinceEpoch,
         }),
         flush: true,
@@ -490,10 +594,10 @@ class AudioClipService {
 
   // ── WAV ────────────────────────────────────────────────────────────────
 
-  static Future<({String path, Duration start, Duration end})> _trimWav(
+  static Future<({String path, List<AudioClipRange> ranges})> _trimWavRanges(
     File source,
     String fileName,
-    ({Duration start, Duration end}) range,
+    List<AudioClipRange> ranges,
     Directory directory,
   ) async {
     final input = await source.open();
@@ -509,35 +613,60 @@ class AudioClipService {
         throw StateError('无法解析这个 WAV 文件');
       }
       final totalFrames = format.dataLength ~/ bytesPerFrame;
-      var startFrame = (range.start.inMilliseconds * format.sampleRate ~/ 1000)
-          .clamp(0, totalFrames);
-      var endFrame =
-          ((range.end.inMilliseconds * format.sampleRate + 999) ~/ 1000).clamp(
-            startFrame,
-            totalFrames,
-          );
-      if (format.audioFormat == 1 && format.bitsPerSample == 16) {
-        final quietStart = await _quietestFrame(
-          input,
-          format,
-          bytesPerFrame,
-          startFrame,
-          totalFrames,
-        );
-        final quietEnd = await _quietestFrame(
-          input,
-          format,
-          bytesPerFrame,
-          endFrame,
-          totalFrames,
-        );
-        // Keep the quiet-boundary adjustment only when it does not shrink
-        // the clip below the one-second minimum.
-        if (quietEnd - quietStart >= format.sampleRate) {
-          startFrame = quietStart;
-          endFrame = quietEnd;
+      final frameRanges = <({int startFrame, int endFrame})>[];
+      var minStart = 0;
+      for (final range in ranges) {
+        var startFrame =
+            (range.start.inMilliseconds * format.sampleRate ~/ 1000).clamp(
+              minStart,
+              totalFrames,
+            );
+        var endFrame =
+            ((range.end.inMilliseconds * format.sampleRate + 999) ~/ 1000)
+                .clamp(startFrame, totalFrames);
+        if (format.audioFormat == 1 && format.bitsPerSample == 16) {
+          final quietStart = startFrame == 0
+              ? 0
+              : (await _quietestFrame(
+                  input,
+                  format,
+                  bytesPerFrame,
+                  startFrame,
+                  totalFrames,
+                )).clamp(minStart, totalFrames);
+          final quietEnd = endFrame == totalFrames
+              ? totalFrames
+              : (await _quietestFrame(
+                  input,
+                  format,
+                  bytesPerFrame,
+                  endFrame,
+                  totalFrames,
+                )).clamp(quietStart, totalFrames);
+          final minSegmentFrames = ranges.length == 1 ? format.sampleRate : 1;
+          if (quietEnd - quietStart >= minSegmentFrames) {
+            startFrame = quietStart;
+            endFrame = quietEnd;
+          }
+        }
+        if (endFrame > startFrame) {
+          frameRanges.add((startFrame: startFrame, endFrame: endFrame));
+          minStart = endFrame;
         }
       }
+      final totalOutputFrames = frameRanges.fold(
+        0,
+        (sum, r) => sum + (r.endFrame - r.startFrame),
+      );
+      if (totalOutputFrames <= 0) {
+        throw StateError('片段为空');
+      }
+
+      final applySpliceFades =
+          frameRanges.length > 1 &&
+          format.audioFormat == 1 &&
+          format.bitsPerSample == 16;
+      final spliceFadeFrames = math.max(1, format.sampleRate * 5 ~/ 1000);
 
       final outputPath = p.join(directory.path, fileName);
       final partial = File('$outputPath.part');
@@ -545,15 +674,59 @@ class AudioClipService {
       var completed = false;
       try {
         await output.writeFrom(_wavHeader(format, 0));
-        var remaining = (endFrame - startFrame) * bytesPerFrame;
-        await input.setPosition(format.dataOffset + startFrame * bytesPerFrame);
-        while (remaining > 0) {
-          final chunk = await input.read(math.min(remaining, 65536));
-          if (chunk.isEmpty) break;
-          await output.writeFrom(chunk);
-          remaining -= chunk.length;
+        var dataLength = 0;
+        for (var i = 0; i < frameRanges.length; i++) {
+          final fr = frameRanges[i];
+          final segFrames = fr.endFrame - fr.startFrame;
+          final fadeIn = applySpliceFades && i > 0;
+          final fadeOut = applySpliceFades && i < frameRanges.length - 1;
+          final effectiveFade = math.min(spliceFadeFrames, segFrames ~/ 2);
+          var remaining = segFrames * bytesPerFrame;
+          var copiedFrames = 0;
+          await input.setPosition(
+            format.dataOffset + fr.startFrame * bytesPerFrame,
+          );
+          while (remaining > 0) {
+            final maxRead = (65536 ~/ bytesPerFrame) * bytesPerFrame;
+            final toRead = math.min(
+              remaining,
+              math.max(bytesPerFrame, maxRead),
+            );
+            final chunk = await input.read(toRead);
+            if (chunk.isEmpty) break;
+            final chunkFrames = chunk.length ~/ bytesPerFrame;
+            Uint8List toWrite = chunk;
+            if ((fadeIn && copiedFrames < effectiveFade) ||
+                (fadeOut &&
+                    copiedFrames + chunkFrames > segFrames - effectiveFade)) {
+              toWrite = Uint8List.fromList(chunk);
+              if (fadeIn && copiedFrames < effectiveFade) {
+                _applyGain(
+                  toWrite,
+                  channels: format.channels,
+                  startFrame: copiedFrames,
+                  fadeFrames: effectiveFade,
+                  fadeIn: true,
+                );
+              }
+              if (fadeOut &&
+                  copiedFrames + chunkFrames > segFrames - effectiveFade) {
+                _applyGain(
+                  toWrite,
+                  channels: format.channels,
+                  startFrame: copiedFrames,
+                  fadeFrames: effectiveFade,
+                  totalFrames: segFrames,
+                  fadeIn: false,
+                );
+              }
+            }
+            await output.writeFrom(toWrite);
+            remaining -= chunk.length;
+            dataLength += chunk.length;
+            copiedFrames += chunkFrames;
+          }
         }
-        final dataLength = (endFrame - startFrame) * bytesPerFrame;
         await output.setPosition(0);
         await output.writeFrom(_wavHeader(format, dataLength));
         await output.flush();
@@ -566,14 +739,23 @@ class AudioClipService {
       await partial.rename(outputPath);
       return (
         path: outputPath,
-        start: Duration(
-          microseconds:
-              startFrame * Duration.microsecondsPerSecond ~/ format.sampleRate,
-        ),
-        end: Duration(
-          microseconds:
-              endFrame * Duration.microsecondsPerSecond ~/ format.sampleRate,
-        ),
+        ranges: [
+          for (final fr in frameRanges)
+            AudioClipRange(
+              start: Duration(
+                microseconds:
+                    fr.startFrame *
+                    Duration.microsecondsPerSecond ~/
+                    format.sampleRate,
+              ),
+              end: Duration(
+                microseconds:
+                    fr.endFrame *
+                    Duration.microsecondsPerSecond ~/
+                    format.sampleRate,
+              ),
+            ),
+        ],
       );
     } finally {
       await input.close();
@@ -738,22 +920,32 @@ class AudioClipService {
 
   // ── Opus (raw frames and Ogg container) ────────────────────────────────
 
-  static Future<({String path, Duration start, Duration end})> _trimRawOpus(
+  static Future<({String path, List<AudioClipRange> ranges})>
+  _trimRawOpusRanges(
     File source,
     String stem,
-    ({Duration start, Duration end}) range,
+    List<AudioClipRange> ranges,
     Directory directory,
     OpusDecoderFactory? decoderFactory,
   ) async {
     final length = await source.length();
     final totalFrames = (length + OggOpus.frameSize - 1) ~/ OggOpus.frameSize;
-    final frames = opusFrameRange(
-      range.start,
-      range.end,
-      totalFrames: totalFrames,
-    );
-    final actualStart = Duration(milliseconds: frames.startFrame * _frameMs);
-    final actualEnd = Duration(milliseconds: frames.endFrame * _frameMs);
+    final frameRanges = <({int startFrame, int endFrame})>[];
+    for (final range in ranges) {
+      final fr = opusFrameRange(
+        range.start,
+        range.end,
+        totalFrames: totalFrames,
+      );
+      if (fr.endFrame > fr.startFrame) frameRanges.add(fr);
+    }
+    final actualRanges = [
+      for (final fr in frameRanges)
+        AudioClipRange(
+          start: Duration(milliseconds: fr.startFrame * _frameMs),
+          end: Duration(milliseconds: fr.endFrame * _frameMs),
+        ),
+    ];
 
     final factory = decoderFactory ?? _defaultDecoder;
     final decoder = factory(_decodeSampleRate);
@@ -761,41 +953,44 @@ class AudioClipService {
     String? wavPath;
     try {
       if (decoder.ensureStarted()) {
-        wavPath = await _decodeFramesToWav(
+        wavPath = await _decodeSegmentsToWav(
           outputPath: p.join(directory.path, '$stem.wav'),
-          frames: () async* {
-            final input = await source.open();
-            try {
-              await input.setPosition(frames.startFrame * OggOpus.frameSize);
-              var remaining =
-                  (frames.endFrame - frames.startFrame) * OggOpus.frameSize;
-              var index = 0;
-              while (remaining > 0) {
-                final chunk = await input.read(
-                  math.min(remaining, OggOpus.frameSize * 100),
-                );
-                if (chunk.isEmpty) break;
-                remaining -= chunk.length;
-                var cursor = 0;
-                while (cursor + 1 < chunk.length) {
-                  final end = math.min(
-                    cursor + OggOpus.frameSize,
-                    chunk.length,
-                  );
-                  final pcm = decoder.decodeFrame(
-                    Uint8List.sublistView(chunk, cursor, end),
-                  );
-                  if (pcm != null && pcm.isNotEmpty) yield pcm;
-                  cursor = end;
-                  if (++index % 200 == 0) {
-                    await Future<void>.delayed(Duration.zero);
+          segments: [
+            for (final fr in frameRanges)
+              () async* {
+                final input = await source.open();
+                try {
+                  await input.setPosition(fr.startFrame * OggOpus.frameSize);
+                  var remaining =
+                      (fr.endFrame - fr.startFrame) * OggOpus.frameSize;
+                  var index = 0;
+                  while (remaining > 0) {
+                    final chunk = await input.read(
+                      math.min(remaining, OggOpus.frameSize * 100),
+                    );
+                    if (chunk.isEmpty) break;
+                    remaining -= chunk.length;
+                    var cursor = 0;
+                    while (cursor + 1 < chunk.length) {
+                      final end = math.min(
+                        cursor + OggOpus.frameSize,
+                        chunk.length,
+                      );
+                      final pcm = decoder.decodeFrame(
+                        Uint8List.sublistView(chunk, cursor, end),
+                      );
+                      if (pcm != null && pcm.isNotEmpty) yield pcm;
+                      cursor = end;
+                      if (++index % 200 == 0) {
+                        await Future<void>.delayed(Duration.zero);
+                      }
+                    }
                   }
+                } finally {
+                  await input.close();
                 }
-              }
-            } finally {
-              await input.close();
-            }
-          }(),
+              }(),
+          ],
         );
         decoded = wavPath != null;
       }
@@ -803,24 +998,25 @@ class AudioClipService {
       decoder.dispose();
     }
     if (decoded) {
-      return (path: wavPath!, start: actualStart, end: actualEnd);
+      return (path: wavPath!, ranges: actualRanges);
     }
 
-    // libopus unavailable: keep the frame-aligned raw slice. The app muxes
-    // it to Ogg for playback and converts it to WAV like any other export.
+    // libopus unavailable: keep the frame-aligned raw slices concatenated.
     final outputPath = p.join(directory.path, '$stem.opus');
     final partial = File('$outputPath.part');
     final input = await source.open();
     final output = await partial.open(mode: FileMode.write);
     var completed = false;
     try {
-      await input.setPosition(frames.startFrame * OggOpus.frameSize);
-      var remaining = (frames.endFrame - frames.startFrame) * OggOpus.frameSize;
-      while (remaining > 0) {
-        final chunk = await input.read(math.min(remaining, 65536));
-        if (chunk.isEmpty) break;
-        await output.writeFrom(chunk);
-        remaining -= chunk.length;
+      for (final fr in frameRanges) {
+        await input.setPosition(fr.startFrame * OggOpus.frameSize);
+        var remaining = (fr.endFrame - fr.startFrame) * OggOpus.frameSize;
+        while (remaining > 0) {
+          final chunk = await input.read(math.min(remaining, 65536));
+          if (chunk.isEmpty) break;
+          await output.writeFrom(chunk);
+          remaining -= chunk.length;
+        }
       }
       await output.flush();
       completed = true;
@@ -831,60 +1027,76 @@ class AudioClipService {
     }
     if (await File(outputPath).exists()) await File(outputPath).delete();
     await partial.rename(outputPath);
-    return (path: outputPath, start: actualStart, end: actualEnd);
+    return (path: outputPath, ranges: actualRanges);
   }
 
-  static Future<({String path, Duration start, Duration end})> _trimOggToWav(
+  static Future<({String path, List<AudioClipRange> ranges})>
+  _trimOggRangesToWav(
     File source,
     String fileName,
-    ({Duration start, Duration end}) range,
+    List<AudioClipRange> ranges,
     Directory directory,
     OpusDecoderFactory? decoderFactory,
   ) async {
     final packets = demuxOggPackets(
       await source.readAsBytes(),
     ).where((packet) => !_isOggHeaderPacket(packet)).toList();
-    final frames = opusFrameRange(
-      range.start,
-      range.end,
-      totalFrames: packets.length,
-    );
+    final frameRanges = <({int startFrame, int endFrame})>[];
+    for (final range in ranges) {
+      final fr = opusFrameRange(
+        range.start,
+        range.end,
+        totalFrames: packets.length,
+      );
+      if (fr.endFrame > fr.startFrame) frameRanges.add(fr);
+    }
     final factory = decoderFactory ?? _defaultDecoder;
     final decoder = factory(_decodeSampleRate);
     try {
       if (!decoder.ensureStarted()) {
         throw StateError('无法解码这段录音，请重新下载后重试');
       }
-      final selected = packets.sublist(frames.startFrame, frames.endFrame);
-      final wavPath = await _decodeFramesToWav(
+      final wavPath = await _decodeSegmentsToWav(
         outputPath: p.join(directory.path, fileName),
-        frames: () async* {
-          var index = 0;
-          for (final packet in selected) {
-            final pcm = decoder.decodeFrame(packet);
-            if (pcm != null && pcm.isNotEmpty) yield pcm;
-            if (++index % 200 == 0) await Future<void>.delayed(Duration.zero);
-          }
-        }(),
+        segments: [
+          for (final fr in frameRanges)
+            () async* {
+              final selected = packets.sublist(fr.startFrame, fr.endFrame);
+              var index = 0;
+              for (final packet in selected) {
+                final pcm = decoder.decodeFrame(packet);
+                if (pcm != null && pcm.isNotEmpty) yield pcm;
+                if (++index % 200 == 0) {
+                  await Future<void>.delayed(Duration.zero);
+                }
+              }
+            }(),
+        ],
       );
       if (wavPath == null) {
         throw StateError('无法解码这段录音，请重新下载后重试');
       }
       return (
         path: wavPath,
-        start: Duration(milliseconds: frames.startFrame * _frameMs),
-        end: Duration(milliseconds: frames.endFrame * _frameMs),
+        ranges: [
+          for (final fr in frameRanges)
+            AudioClipRange(
+              start: Duration(milliseconds: fr.startFrame * _frameMs),
+              end: Duration(milliseconds: fr.endFrame * _frameMs),
+            ),
+        ],
       );
     } finally {
       decoder.dispose();
     }
   }
 
-  /// Streams decoded PCM16 into a WAV file with short fades at both ends.
+  /// Streams one or more decoded PCM16 segments into a single WAV file with
+  /// short fades at every segment boundary so splices never click.
   /// Returns null (and removes the partial file) when nothing decoded.
-  static Future<String?> _decodeFramesToWav({
+  static Future<String?> _decodeSegmentsToWav({
     required String outputPath,
-    required Stream<Uint8List> frames,
+    required List<Stream<Uint8List>> segments,
   }) async {
     final partial = File('$outputPath.part');
     final output = await partial.open(mode: FileMode.write);
@@ -903,62 +1115,61 @@ class AudioClipService {
       dataLength: 0,
     );
     var pcmLength = 0;
-    var completedFrames = 0;
-    final tail = BytesBuilder(copy: false);
-    var tailBytes = 0;
     var success = false;
     String? resultPath;
     try {
       await output.writeFrom(_wavHeader(format, 0));
-      await for (final pcm in frames) {
-        var chunk = pcm;
-        // Fade-in over the first few milliseconds.
-        if (completedFrames < fadeFrames) {
-          chunk = Uint8List.fromList(chunk);
-          _applyGain(
-            chunk,
-            channels: channels,
-            startFrame: completedFrames,
-            fadeFrames: fadeFrames,
-            fadeIn: true,
-          );
-        }
-        tail.add(chunk);
-        tailBytes += chunk.length;
-        completedFrames += chunk.length ~/ bytesPerFrame;
-        if (tailBytes > fadeBytes + 65536) {
-          final buffered = tail.takeBytes();
-          tailBytes = 0;
-          final keep = fadeBytes;
-          final flushLength =
-              ((buffered.length - keep) ~/ bytesPerFrame) * bytesPerFrame;
-          if (flushLength > 0) {
-            await output.writeFrom(
-              Uint8List.sublistView(buffered, 0, flushLength),
+      for (final frames in segments) {
+        var completedFrames = 0;
+        final tail = BytesBuilder(copy: false);
+        var tailBytes = 0;
+        await for (final pcm in frames) {
+          var chunk = pcm;
+          if (completedFrames < fadeFrames) {
+            chunk = Uint8List.fromList(chunk);
+            _applyGain(
+              chunk,
+              channels: channels,
+              startFrame: completedFrames,
+              fadeFrames: fadeFrames,
+              fadeIn: true,
             );
-            pcmLength += flushLength;
           }
-          if (buffered.length > flushLength) {
-            tail.add(Uint8List.sublistView(buffered, flushLength));
-            tailBytes = buffered.length - flushLength;
+          tail.add(chunk);
+          tailBytes += chunk.length;
+          completedFrames += chunk.length ~/ bytesPerFrame;
+          if (tailBytes > fadeBytes + 65536) {
+            final buffered = tail.takeBytes();
+            tailBytes = 0;
+            final flushLength =
+                ((buffered.length - fadeBytes) ~/ bytesPerFrame) *
+                bytesPerFrame;
+            if (flushLength > 0) {
+              await output.writeFrom(
+                Uint8List.sublistView(buffered, 0, flushLength),
+              );
+              pcmLength += flushLength;
+            }
+            if (buffered.length > flushLength) {
+              tail.add(Uint8List.sublistView(buffered, flushLength));
+              tailBytes = buffered.length - flushLength;
+            }
           }
         }
+        final tailData = Uint8List.fromList(tail.takeBytes());
+        if (tailData.isEmpty) continue;
+        final tailFrames = tailData.length ~/ bytesPerFrame;
+        _applyGain(
+          tailData,
+          channels: channels,
+          startFrame: completedFrames - tailFrames,
+          fadeFrames: fadeFrames,
+          totalFrames: completedFrames,
+          fadeIn: false,
+        );
+        await output.writeFrom(tailData);
+        pcmLength += tailData.length;
       }
-      final tailData = Uint8List.fromList(tail.takeBytes());
-      if (pcmLength == 0 && tailData.isEmpty) {
-        return null;
-      }
-      final tailFrames = tailData.length ~/ bytesPerFrame;
-      _applyGain(
-        tailData,
-        channels: channels,
-        startFrame: completedFrames - tailFrames,
-        fadeFrames: fadeFrames,
-        totalFrames: completedFrames,
-        fadeIn: false,
-      );
-      await output.writeFrom(tailData);
-      pcmLength += tailData.length;
       if (pcmLength == 0) {
         return null;
       }

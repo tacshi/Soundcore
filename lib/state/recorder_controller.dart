@@ -40,7 +40,8 @@ import 'transcript_store.dart';
 import 'recording.dart';
 import 'moss_jobs.dart';
 
-export '../audio/audio_clip_service.dart' show AudioClipResult, SavedAudioClip;
+export '../audio/audio_clip_service.dart'
+    show AudioClipRange, AudioClipResult, SavedAudioClip;
 export 'device_store.dart' show DeviceAuthCredentials;
 export '../crypto/btsnoop_parser.dart' show ExtractedBindingCredentials;
 export 'recording.dart';
@@ -4614,16 +4615,27 @@ class RecorderController extends ChangeNotifier {
     int? sourceFileId,
     required Duration start,
     required Duration end,
+  }) => createClipFromRanges(
+    sourcePath: sourcePath,
+    sourceFileId: sourceFileId,
+    ranges: [AudioClipRange(start: start, end: end)],
+  );
+
+  /// Splices one or more kept [ranges] of [sourcePath] into a new local
+  /// recording next to the original.
+  Future<AudioClipResult> createClipFromRanges({
+    required String sourcePath,
+    int? sourceFileId,
+    required List<AudioClipRange> ranges,
   }) async {
     _requireFinishedRecording(sourcePath);
     if (_fileJobKey == _recordingKey(path: sourcePath)) {
       throw StateError('处理完成后再剪辑');
     }
     final label = ExportCatalog.editableLabelFromPath(sourcePath);
-    final result = await AudioClipService.createClip(
+    final result = await AudioClipService.createClipFromRanges(
       sourcePath: sourcePath,
-      start: start,
-      end: end,
+      ranges: ranges,
       sourceFileId: sourceFileId ?? fileIdFromPath(sourcePath),
       sourceLabel: label.isNotEmpty
           ? label
@@ -4650,6 +4662,7 @@ class RecorderController extends ChangeNotifier {
           clipId: result.clipId,
           start: result.start,
           end: result.end,
+          ranges: result.ranges,
         );
       }
     }

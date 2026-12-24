@@ -16,6 +16,7 @@ class _ClipController extends RecorderController {
 
   Duration? createdStart;
   Duration? createdEnd;
+  List<AudioClipRange>? createdRanges;
   Duration fakeDuration = const Duration(seconds: 60);
   List<SavedAudioClip> existing = const [];
 
@@ -55,11 +56,31 @@ class _ClipController extends RecorderController {
   }) async {
     createdStart = start;
     createdEnd = end;
+    createdRanges = [AudioClipRange(start: start, end: end)];
     return AudioClipResult(
       path: '/tmp/200_片段.wav',
       clipId: 200,
       start: start,
       end: end,
+      ranges: createdRanges!,
+    );
+  }
+
+  @override
+  Future<AudioClipResult> createClipFromRanges({
+    required String sourcePath,
+    int? sourceFileId,
+    required List<AudioClipRange> ranges,
+  }) async {
+    createdStart = ranges.first.start;
+    createdEnd = ranges.last.end;
+    createdRanges = ranges;
+    return AudioClipResult(
+      path: '/tmp/201_片段_2段.wav',
+      clipId: 201,
+      start: ranges.first.start,
+      end: ranges.last.end,
+      ranges: ranges,
     );
   }
 
@@ -634,4 +655,141 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'splitting at playhead and deleting a part exports the remaining part',
+    (tester) async {
+      final c = _ClipController();
+      addTearDown(c.dispose);
+      await _pumpEditor(tester, c);
+
+      // Initially playhead is at 0s so split is disabled, and delete is disabled
+      // because only one part exists.
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.byKey(const ValueKey('clip-split-button')),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.byKey(const ValueKey('clip-delete-segment-button')),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      // Move playhead to 20s and split into [0-20s] and [20-60s].
+      c.position = const Duration(seconds: 20);
+      c.notifyListeners();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('clip-split-button')));
+      await tester.pump();
+
+      expect(find.byKey(const ValueKey('clip-segment-0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('clip-segment-1')), findsOneWidget);
+      // First half is selected right after splitting; delete it.
+      await tester.tap(
+        find.byKey(const ValueKey('clip-delete-segment-button')),
+      );
+      await tester.pump();
+
+      expect(chipText('clip-start-readout', '00:20.0'), findsOneWidget);
+      expect(chipText('clip-end-readout', '01:00.0'), findsOneWidget);
+      expect(chipText('clip-duration-readout', '00:40.0'), findsOneWidget);
+
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('clip-save-button')),
+      );
+      await tester.tap(find.byKey(const ValueKey('clip-save-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(c.createdStart, const Duration(seconds: 20));
+      expect(c.createdEnd, const Duration(seconds: 60));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'splitting twice and deleting middle skips deleted gap on audition and splices on save',
+    (tester) async {
+      final c = _ClipController();
+      addTearDown(c.dispose);
+      await _pumpEditor(tester, c);
+
+      // Split at 15s -> [0-15s], [15-60s].
+      c.position = const Duration(seconds: 15);
+      c.notifyListeners();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('clip-split-button')));
+      await tester.pump();
+
+      // Split at 40s -> [0-15s], [15-40s] (selected), [40-60s].
+      c.position = const Duration(seconds: 40);
+      c.notifyListeners();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('clip-split-button')));
+      await tester.pump();
+
+      // Delete middle part [15-40s].
+      await tester.tap(
+        find.byKey(const ValueKey('clip-delete-segment-button')),
+      );
+      await tester.pump();
+      expect(chipText('clip-duration-readout', '00:35.0'), findsOneWidget);
+
+      // Selecting the deleted chip shows the restore button; undo also works.
+      await tester.tap(find.byKey(const ValueKey('clip-segment-1')));
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('clip-restore-segment-button')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('clip-restore-segment-button')),
+      );
+      await tester.pump();
+      expect(chipText('clip-duration-readout', '01:00.0'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('clip-undo-button')));
+      await tester.pump();
+      expect(chipText('clip-duration-readout', '00:35.0'), findsOneWidget);
+
+      // Audition plays [0-15s] then jumps over [15-40s] straight to 40s.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('clip-play-selection')),
+      );
+      await tester.tap(find.byKey(const ValueKey('clip-play-selection')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(c.isPlaying, isTrue);
+      expect(c.position, Duration.zero);
+
+      c.position = const Duration(seconds: 15);
+      c.notifyListeners();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(c.position, const Duration(seconds: 40));
+
+      // Save splices both kept ranges via createClipFromRanges.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('clip-save-button')),
+      );
+      await tester.tap(find.byKey(const ValueKey('clip-save-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(c.createdRanges, const [
+        AudioClipRange(start: Duration.zero, end: Duration(seconds: 15)),
+        AudioClipRange(
+          start: Duration(seconds: 40),
+          end: Duration(seconds: 60),
+        ),
+      ]);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

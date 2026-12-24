@@ -1034,6 +1034,58 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  for (final width in [390.0, 320.0]) {
+    testWidgets(
+      'inline player centers play button between speed and clip controls at ${width.toInt()}px',
+      (tester) async {
+        const reference = RecordingReference(fileId: 100, path: '/tmp/100.wav');
+        final c = _RecordingController()..exportedPaths = [reference.path!];
+        c.views[reference.key] = const RecordingViewData(
+          reference: reference,
+          path: '/tmp/100.wav',
+          title: '访谈录音',
+          text: '',
+        );
+        addTearDown(c.dispose);
+        await pump(
+          tester,
+          c,
+          const RecordingDetailScreen(reference: reference),
+          size: Size(width, 844),
+        );
+
+        final player = find.byType(InlinePlayer);
+        final speed = find.byTooltip('播放速度');
+        final play = find.byTooltip('播放录音');
+        final clip = find.byKey(const ValueKey('inline-player-clip'));
+        expect(speed, findsOneWidget);
+        expect(play, findsOneWidget);
+        expect(clip, findsOneWidget);
+
+        // Play sits centered horizontally between speed on the left and clip on
+        // the right, all aligned on the same row without overflow.
+        expect(
+          tester.getCenter(play).dx,
+          closeTo(tester.getCenter(player).dx, 2),
+        );
+        expect(tester.getCenter(speed).dx, lessThan(tester.getCenter(play).dx));
+        expect(
+          tester.getCenter(clip).dx,
+          greaterThan(tester.getCenter(play).dx),
+        );
+        expect(
+          tester.getCenter(speed).dy,
+          closeTo(tester.getCenter(play).dy, 2),
+        );
+        expect(
+          tester.getCenter(clip).dy,
+          closeTo(tester.getCenter(play).dy, 2),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 }
 
 class _RecordingController extends RecorderController {
