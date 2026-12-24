@@ -20,11 +20,40 @@ enum _Audition { none, selection, full }
 
 enum _DragMode { none, start, end, move, scrub }
 
+class _ClipSegment {
+  const _ClipSegment({
+    required this.start,
+    required this.end,
+    this.deleted = false,
+  });
+
+  final Duration start;
+  final Duration end;
+  final bool deleted;
+
+  Duration get duration => end - start;
+
+  _ClipSegment copyWith({Duration? start, Duration? end, bool? deleted}) =>
+      _ClipSegment(
+        start: start ?? this.start,
+        end: end ?? this.end,
+        deleted: deleted ?? this.deleted,
+      );
+}
+
+class _UndoSnapshot {
+  const _UndoSnapshot(this.segments, this.selectedIndex);
+
+  final List<_ClipSegment> segments;
+  final int selectedIndex;
+}
+
 /// Full-screen clip editor for one local recording.
 ///
 /// Gestures mirror common mobile editors: drag either handle to trim, tap the
 /// waveform to move the playhead, drag inside the selection to move the whole
-/// range. Stepper buttons and "set to playhead" actions provide a precise,
+/// range, split at the playhead into multiple parts, and delete any unwanted
+/// part. Stepper buttons and "set to playhead" actions provide a precise,
 /// non-gesture path that is easier to discover and to use with switch access.
 class AudioClipEditorScreen extends StatefulWidget {
   const AudioClipEditorScreen({
@@ -51,8 +80,9 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
   bool _loadFailed = false;
   bool _selectionReady = false;
 
-  Duration _start = Duration.zero;
-  Duration _end = Duration.zero;
+  List<_ClipSegment> _segments = const [];
+  int _selectedIndex = 0;
+  final List<_UndoSnapshot> _undoStack = [];
   Duration _playhead = Duration.zero;
 
   bool _loop = true;
@@ -74,23 +104,99 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
   Duration _lastPosition = Duration.zero;
 
   static const _minimum = Duration(seconds: 1);
+  static const _minSplitPart = Duration(milliseconds: 500);
   static const _snap = Duration(milliseconds: 100);
+  static const _maxUndoEntries = 50;
 
   Duration get _totalOrZero => _total ?? Duration.zero;
-  Duration get _selectionLength => _end - _start;
-  bool get _isFullRange =>
-      _selectionReady &&
-      _total != null &&
-      _start == Duration.zero &&
-      _end == _total;
+
+  _ClipSegment? get _activeSegment => _segments.isEmpty
+      ? null
+      : _segments[_selectedIndex.clamp(0, _segments.length - 1)];
+
+  Duration get _start => _activeSegment?.start ?? Duration.zero;
+  Duration get _end => _activeSegment?.end ?? Duration.zero;
+  Duration get _minSegmentDuration =>
+      _segments.length == 1 ? _minimum : _minSplitPart;
+
+  List<_ClipSegment> get _keptSegments =>
+      _segments.where((segment) => !segment.deleted).toList();
+
+  /// Merged chronological kept ranges ready for audition and export.
+  List<AudioClipRange> get _keptRanges {
+    final ranges = <AudioClipRange>[];
+    for (final segment in _segments) {
+      if (segment.deleted || segment.end <= segment.start) continue;
+      if (ranges.isNotEmpty && segment.start <= ranges.last.end) {
+        final previous = ranges.removeLast();
+        ranges.add(
+          AudioClipRange(
+            start: previous.start,
+            end: segment.end > previous.end ? segment.end : previous.end,
+          ),
+        );
+      } else {
+        ranges.add(AudioClipRange(start: segment.start, end: segment.end));
+      }
+    }
+    return ranges;
+  }
+
+  Duration get _totalKeptDuration =>
+      _keptRanges.fold(Duration.zero, (sum, range) => sum + range.duration);
+
+  bool get _isFullRange {
+    if (!_selectionReady || _total == null) return false;
+    final ranges = _keptRanges;
+    return ranges.length == 1 &&
+        ranges.single.start == Duration.zero &&
+        ranges.single.end == _total;
+  }
+
   bool get _canExport =>
       _selectionReady &&
       !_isFullRange &&
-      _selectionLength >= _minimum &&
+      _totalKeptDuration >= _minimum &&
       !_saving &&
       !_sharing;
+
+  int? get _splittableSegmentIndex {
+    if (!_selectionReady) return null;
+    final t = _snapTo(_playhead);
+    for (var i = 0; i < _segments.length; i++) {
+      final segment = _segments[i];
+      if (segment.deleted) continue;
+      if (t >= segment.start + _minSplitPart &&
+          t <= segment.end - _minSplitPart) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  bool get _canSplit => _splittableSegmentIndex != null;
+
+  bool get _activeIsDeleted => _activeSegment?.deleted ?? false;
+
+  bool get _canDeleteSelected =>
+      _selectionReady &&
+      _activeSegment != null &&
+      !_activeSegment!.deleted &&
+      _keptSegments.length > 1;
+
+  bool get _canAdjustActive =>
+      _selectionReady && _activeSegment != null && !_activeSegment!.deleted;
+
   bool get _selectionPlaying => _audition == _Audition.selection && _wasPlaying;
   bool get _fullPlaying => _audition == _Audition.full && _wasPlaying;
+
+  ({Duration minStart, Duration maxEnd}) _boundsFor(int index) {
+    final minStart = index > 0 ? _segments[index - 1].end : Duration.zero;
+    final maxEnd = index + 1 < _segments.length
+        ? _segments[index + 1].start
+        : _totalOrZero;
+    return (minStart: minStart, maxEnd: maxEnd);
+  }
 
   @override
   void initState() {
@@ -144,25 +250,40 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
       _exportedPathsKey = _c.exportedPaths.join('\u0001');
       if (total != null && total > Duration.zero) {
         _total = total;
-        if (!_selectionReady) {
-          _start = Duration.zero;
-          _end = total;
+        if (!_selectionReady || _segments.isEmpty) {
+          _segments = [_ClipSegment(start: Duration.zero, end: total)];
+          _selectedIndex = 0;
         } else {
-          // The user may already have trimmed (controls unlock as soon as
-          // the player reports a duration, before peaks finish loading).
-          // Preserve that selection, only clamping it to the loaded total.
-          var s = _start;
-          var e = _end;
-          if (s < Duration.zero) s = Duration.zero;
-          if (s > total - _minimum) s = total - _minimum;
-          if (e < s + _minimum) e = s + _minimum;
-          if (e > total) e = total;
-          if (e - s < _minimum && total >= _minimum) {
-            s = total - _minimum;
-            e = total;
+          // The user may already have edited (controls unlock as soon as the
+          // player reports a duration, before peaks finish loading).
+          // Preserve those segments, only clamping them to the loaded total.
+          final clamped = <_ClipSegment>[];
+          for (final seg in _segments) {
+            var s = seg.start;
+            var e = seg.end;
+            if (s < Duration.zero) s = Duration.zero;
+            if (e > total) e = total;
+            if (clamped.isNotEmpty && s < clamped.last.end) {
+              s = clamped.last.end;
+            }
+            if (e > s) {
+              clamped.add(seg.copyWith(start: s, end: e));
+            }
           }
-          _start = s;
-          _end = e;
+          if (clamped.isEmpty) {
+            _segments = [_ClipSegment(start: Duration.zero, end: total)];
+            _selectedIndex = 0;
+          } else {
+            if (clamped.length == 1 &&
+                clamped.single.duration < _minimum &&
+                total >= _minimum) {
+              var s = clamped.single.start;
+              if (s > total - _minimum) s = total - _minimum;
+              clamped[0] = clamped.single.copyWith(start: s, end: s + _minimum);
+            }
+            _segments = clamped;
+            _selectedIndex = _selectedIndex.clamp(0, _segments.length - 1);
+          }
         }
         _selectionReady = true;
         _loadFailed = false;
@@ -187,8 +308,8 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     if (_total == null && loaded && c.duration > Duration.zero) {
       _total = c.duration;
       if (!_selectionReady) {
-        _start = Duration.zero;
-        _end = c.duration;
+        _segments = [_ClipSegment(start: Duration.zero, end: c.duration)];
+        _selectedIndex = 0;
         _selectionReady = true;
         _loadFailed = false;
       }
@@ -220,44 +341,64 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     required Duration position,
   }) {
     if (_audition != _Audition.selection || !loaded) return;
-    if (playing && position >= _end) {
-      if (_loopSeekInFlight) return;
-      _loopSeekInFlight = true;
-      if (_loop) {
-        unawaited(
-          _c.seekTo(_start).whenComplete(() => _loopSeekInFlight = false),
-        );
-      } else {
-        _audition = _Audition.none;
-        unawaited(_c.pause().whenComplete(() => _loopSeekInFlight = false));
+    final ranges = _keptRanges;
+    if (ranges.isEmpty) return;
+
+    if (playing) {
+      if (position >= ranges.last.end) {
+        if (_loopSeekInFlight) return;
+        _loopSeekInFlight = true;
+        if (_loop) {
+          unawaited(
+            _c
+                .seekTo(ranges.first.start)
+                .whenComplete(() => _loopSeekInFlight = false),
+          );
+        } else {
+          _audition = _Audition.none;
+          unawaited(_c.pause().whenComplete(() => _loopSeekInFlight = false));
+        }
+        return;
       }
-      return;
+      // Skip deleted gaps during multi-segment audition.
+      for (var i = 0; i < ranges.length - 1; i++) {
+        if (position >= ranges[i].end && position < ranges[i + 1].start) {
+          if (_loopSeekInFlight) return;
+          _loopSeekInFlight = true;
+          unawaited(
+            _c
+                .seekTo(ranges[i + 1].start)
+                .whenComplete(() => _loopSeekInFlight = false),
+          );
+          return;
+        }
+      }
     }
-    // The selection ends exactly at the file end: the player reports
+
+    // The final kept range ends at the file end: the player reports
     // "completed" (position reset to zero, not playing) instead of crossing
-    // the end position. Restart only on that genuine completion signature —
-    // selection reaching the file end, position reset to zero. An external
-    // pause near the end leaves the position near the end and must not
-    // restart playback.
+    // the end position. Restart only on that genuine completion signature.
     if (!playing &&
         _wasPlaying &&
         _loop &&
         position == Duration.zero &&
-        _end >= _totalOrZero &&
-        _lastPosition >= _end - const Duration(milliseconds: 300) &&
-        _lastPosition > _start &&
+        ranges.last.end >= _totalOrZero &&
+        _lastPosition >= ranges.last.end - const Duration(milliseconds: 300) &&
+        _lastPosition > ranges.first.start &&
         !_loopSeekInFlight) {
       _loopSeekInFlight = true;
       unawaited(
-        _restartSelection().whenComplete(() => _loopSeekInFlight = false),
+        _restartSelection(
+          ranges.first.start,
+        ).whenComplete(() => _loopSeekInFlight = false),
       );
     }
   }
 
-  Future<void> _restartSelection() async {
-    await _c.seekTo(_start);
+  Future<void> _restartSelection(Duration start) async {
+    await _c.seekTo(start);
     if (!mounted || _audition != _Audition.selection) return;
-    setState(() => _playhead = _start);
+    setState(() => _playhead = start);
     // just_audio's play() future only completes when playback stops, so
     // awaiting it here would keep _loopSeekInFlight set for the whole pass
     // and block the next loop (and any end moved earlier in the meantime).
@@ -267,8 +408,6 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
   void _notice(String message) {
     if (!mounted) return;
     final messenger = ScaffoldMessenger.of(context);
-    // Replace any queued toast instead of stacking behind it, and dismiss
-    // automatically after a short interval.
     messenger.clearSnackBars();
     messenger.showSnackBar(
       SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
@@ -293,6 +432,16 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     return hours > 0 ? '$hours:$mm:$ss.$tenths' : '$mm:$ss.$tenths';
   }
 
+  static String _fmtShort(Duration value) {
+    final totalSeconds = value.inSeconds < 0 ? 0 : value.inSeconds;
+    final hours = totalSeconds ~/ 3600;
+    final minutes = (totalSeconds % 3600) ~/ 60;
+    final seconds = totalSeconds % 60;
+    final mm = minutes.toString().padLeft(2, '0');
+    final ss = seconds.toString().padLeft(2, '0');
+    return hours > 0 ? '$hours:$mm:$ss' : '$mm:$ss';
+  }
+
   Duration _snapTo(Duration value) {
     final total = _totalOrZero;
     final totalMs = total.inMilliseconds;
@@ -307,79 +456,183 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     return Duration(milliseconds: ms);
   }
 
-  void _applySelection(Duration start, Duration end) {
-    if (!_selectionReady) return;
-    final total = _totalOrZero;
+  void _pushUndo() {
+    _undoStack.add(_UndoSnapshot(List.of(_segments), _selectedIndex));
+    if (_undoStack.length > _maxUndoEntries) {
+      _undoStack.removeAt(0);
+    }
+  }
+
+  void _undo() {
+    if (_undoStack.isEmpty) return;
+    final snapshot = _undoStack.removeLast();
+    HapticFeedback.selectionClick();
+    setState(() {
+      _segments = snapshot.segments;
+      _selectedIndex = snapshot.selectedIndex.clamp(0, _segments.length - 1);
+      _justSavedPath = null;
+    });
+  }
+
+  void _splitAtPlayhead() {
+    final index = _splittableSegmentIndex;
+    if (index == null) return;
+    final cut = _snapTo(_playhead);
+    final segment = _segments[index];
+    _pushUndo();
+    HapticFeedback.selectionClick();
+    final updated = List<_ClipSegment>.of(_segments);
+    updated.replaceRange(index, index + 1, [
+      segment.copyWith(end: cut),
+      segment.copyWith(start: cut),
+    ]);
+    setState(() {
+      _segments = updated;
+      _selectedIndex = index;
+      _justSavedPath = null;
+    });
+  }
+
+  void _deleteSelectedSegment() {
+    if (!_canDeleteSelected) return;
+    final index = _selectedIndex.clamp(0, _segments.length - 1);
+    _pushUndo();
+    HapticFeedback.selectionClick();
+    final updated = List<_ClipSegment>.of(_segments);
+    updated[index] = updated[index].copyWith(deleted: true);
+
+    // Move selection to the nearest remaining kept segment so handles and
+    // steppers stay immediately usable.
+    var nextSelected = index;
+    for (var i = index + 1; i < updated.length; i++) {
+      if (!updated[i].deleted) {
+        nextSelected = i;
+        break;
+      }
+    }
+    if (nextSelected == index) {
+      for (var i = index - 1; i >= 0; i--) {
+        if (!updated[i].deleted) {
+          nextSelected = i;
+          break;
+        }
+      }
+    }
+    setState(() {
+      _segments = updated;
+      _selectedIndex = nextSelected;
+      _justSavedPath = null;
+    });
+  }
+
+  void _restoreSelectedSegment() {
+    final segment = _activeSegment;
+    if (!_selectionReady || segment == null || !segment.deleted) return;
+    final index = _selectedIndex.clamp(0, _segments.length - 1);
+    _pushUndo();
+    HapticFeedback.selectionClick();
+    final updated = List<_ClipSegment>.of(_segments);
+    updated[index] = updated[index].copyWith(deleted: false);
+    setState(() {
+      _segments = updated;
+      _justSavedPath = null;
+    });
+  }
+
+  void _selectSegment(int index, {bool seekToStart = true}) {
+    if (index < 0 || index >= _segments.length) return;
+    setState(() => _selectedIndex = index);
+    if (seekToStart) {
+      unawaited(_seekPlayhead(_segments[index].start, fromScrub: true));
+    }
+  }
+
+  void _applyActiveSelection(Duration start, Duration end) {
+    if (!_canAdjustActive) return;
+    final index = _selectedIndex.clamp(0, _segments.length - 1);
+    final bounds = _boundsFor(index);
+    final minLen = _minSegmentDuration;
     var s = start;
     var e = end;
-    if (s < Duration.zero) s = Duration.zero;
-    if (s > total - _minimum) s = total - _minimum;
-    if (e < s + _minimum) e = s + _minimum;
-    if (e > total) e = total;
-    if (s == _start && e == _end) return;
+    if (s < bounds.minStart) s = bounds.minStart;
+    if (s > bounds.maxEnd - minLen) s = bounds.maxEnd - minLen;
+    if (e < s + minLen) e = s + minLen;
+    if (e > bounds.maxEnd) e = bounds.maxEnd;
+    final current = _segments[index];
+    if (s == current.start && e == current.end) return;
+    final updated = List<_ClipSegment>.of(_segments);
+    updated[index] = current.copyWith(start: s, end: e);
     setState(() {
-      _start = s;
-      _end = e;
+      _segments = updated;
       _justSavedPath = null;
     });
   }
 
   /// Moves only the start edge (drag/stepper), stopping at the end edge.
   void _moveStart(Duration target) {
-    if (!_selectionReady) return;
+    if (!_canAdjustActive) return;
     var s = _snapTo(target);
-    final latestStart = _end - _minimum;
+    final latestStart = _end - _minSegmentDuration;
     if (s > latestStart) s = latestStart;
-    _applySelection(s, _end);
+    _applyActiveSelection(s, _end);
   }
 
   /// Moves only the end edge (drag/stepper), stopping at the start edge.
   void _moveEnd(Duration target) {
-    if (!_selectionReady) return;
+    if (!_canAdjustActive) return;
     var e = _snapTo(target);
-    final earliestEnd = _start + _minimum;
+    final earliestEnd = _start + _minSegmentDuration;
     if (e < earliestEnd) e = earliestEnd;
-    _applySelection(_start, e);
+    _applyActiveSelection(_start, e);
   }
 
-  /// Moves the whole selection, preserving its exact length.
+  /// Moves the whole active segment, preserving its exact length.
   void _moveRange(Duration newStart) {
-    if (!_selectionReady) return;
+    if (!_canAdjustActive) return;
+    final index = _selectedIndex.clamp(0, _segments.length - 1);
+    final bounds = _boundsFor(index);
     final length = _end - _start;
     var s = newStart;
-    if (s < Duration.zero) s = Duration.zero;
-    final maxStart = _totalOrZero - length;
+    if (s < bounds.minStart) s = bounds.minStart;
+    final maxStart = bounds.maxEnd - length;
     if (s > maxStart) s = maxStart;
-    _applySelection(s, s + length);
+    _applyActiveSelection(s, s + length);
   }
 
   /// Sets the start to the playhead even when the playhead is past the
   /// current end (marking a later clip): the end moves forward to keep a
   /// valid selection instead of clamping the start back before the end.
   void _setStartToPlayhead() {
-    if (!_selectionReady) return;
+    if (!_canAdjustActive) return;
+    final index = _selectedIndex.clamp(0, _segments.length - 1);
+    final bounds = _boundsFor(index);
+    final minLen = _minSegmentDuration;
     final t = _snapTo(_playhead);
-    if (t + _minimum <= _end) {
-      _applySelection(t, _end);
+    if (t + minLen <= _end) {
+      _applyActiveSelection(t, _end);
       return;
     }
     var s = t;
-    final latestStart = _totalOrZero - _minimum;
+    final latestStart = bounds.maxEnd - minLen;
     if (s > latestStart) s = latestStart;
-    _applySelection(s, s + _minimum);
+    _applyActiveSelection(s, s + minLen);
   }
 
   /// Mirror of [_setStartToPlayhead] for the end edge.
   void _setEndToPlayhead() {
-    if (!_selectionReady) return;
+    if (!_canAdjustActive) return;
+    final index = _selectedIndex.clamp(0, _segments.length - 1);
+    final bounds = _boundsFor(index);
+    final minLen = _minSegmentDuration;
     final t = _snapTo(_playhead);
-    if (t - _minimum >= _start) {
-      _applySelection(_start, t);
+    if (t - minLen >= _start) {
+      _applyActiveSelection(_start, t);
       return;
     }
     var e = t;
-    if (e < _minimum) e = _minimum;
-    _applySelection(e - _minimum, e);
+    final earliestEnd = bounds.minStart + minLen;
+    if (e < earliestEnd) e = earliestEnd;
+    _applyActiveSelection(e - minLen, e);
   }
 
   void _setPlayingAudition(_Audition value) {
@@ -408,6 +661,8 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
 
   Future<void> _toggleSelectionPlayback() async {
     if (!_selectionReady) return;
+    final ranges = _keptRanges;
+    if (ranges.isEmpty) return;
     if (_audition == _Audition.selection && _c.isPlaying) {
       _setPlayingAudition(_Audition.none);
       await _c.pause();
@@ -420,13 +675,13 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     }
     // Seek first, with enforcement suppressed, and only then enter selection
     // audition. Otherwise the still-beyond-the-end playhead position during
-    // the seek makes the listener pause (loop off) or fight the seek, and
-    // playback ends up running past the selection with audition cleared.
+    // the seek makes the listener pause (loop off) or fight the seek.
     _loopSeekInFlight = true;
     try {
-      await _c.seekTo(_start);
+      final firstStart = ranges.first.start;
+      await _c.seekTo(firstStart);
       if (!mounted) return;
-      setState(() => _playhead = _start);
+      setState(() => _playhead = firstStart);
       _setPlayingAudition(_Audition.selection);
       unawaited(_c.play());
     } finally {
@@ -451,22 +706,32 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     unawaited(_c.play());
   }
 
-  static String _rangeKeyFor(Duration start, Duration end) =>
-      '${start.inMilliseconds}-${end.inMilliseconds}';
+  static String _rangeKeyFor(List<AudioClipRange> ranges) => ranges
+      .map((r) => '${r.start.inMilliseconds}-${r.end.inMilliseconds}')
+      .join(',');
 
-  /// Creates (or reuses) the clip for the range captured by the caller.
-  /// The range is passed in explicitly so edits made while an earlier save
+  /// Creates (or reuses) the clip for the ranges captured by the caller.
+  /// Ranges are passed in explicitly so edits made while an earlier save
   /// is still running can never relabel that save's output as their own.
-  Future<String> _ensureSavedClip(Duration start, Duration end) async {
-    final key = _rangeKeyFor(start, end);
+  Future<String> _ensureSavedClip(List<AudioClipRange> ranges) async {
+    final key = _rangeKeyFor(ranges);
     final existing = _savedByRange[key];
     if (existing != null && await File(existing).exists()) return existing;
-    final result = await _c.createClip(
-      sourcePath: widget.path,
-      sourceFileId: widget.fileId,
-      start: start,
-      end: end,
-    );
+    final AudioClipResult result;
+    if (ranges.length == 1) {
+      result = await _c.createClip(
+        sourcePath: widget.path,
+        sourceFileId: widget.fileId,
+        start: ranges.single.start,
+        end: ranges.single.end,
+      );
+    } else {
+      result = await _c.createClipFromRanges(
+        sourcePath: widget.path,
+        sourceFileId: widget.fileId,
+        ranges: ranges,
+      );
+    }
     _savedByRange[key] = result.path;
     return result.path;
   }
@@ -544,18 +809,18 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
 
   Future<void> _save() async {
     if (!_canExport) return;
-    final start = _start;
-    final end = _end;
+    final ranges = _keptRanges;
+    final savedKey = _rangeKeyFor(ranges);
     setState(() {
       _saving = true;
       _justSavedPath = null;
     });
     try {
-      final path = await _ensureSavedClip(start, end);
+      final path = await _ensureSavedClip(ranges);
       if (!mounted) return;
-      // Only celebrate inline when the user is still looking at the range
-      // that was saved; edits made during the save keep their own range.
-      if (_start == start && _end == end) {
+      // Only celebrate inline when the user is still looking at the ranges
+      // that were saved; edits made during the save keep their own state.
+      if (_rangeKeyFor(_keptRanges) == savedKey) {
         setState(() => _justSavedPath = path);
       }
       await _refreshClips();
@@ -571,11 +836,11 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
 
   Future<void> _share() async {
     if (!_canExport) return;
-    final start = _start;
-    final end = _end;
+    final ranges = _keptRanges;
+    final savedKey = _rangeKeyFor(ranges);
     setState(() => _sharing = true);
     try {
-      final path = await _ensureSavedClip(start, end);
+      final path = await _ensureSavedClip(ranges);
       final paths = await _c.prepareLocalSharePaths([path]);
       if (paths.isEmpty) throw StateError('找不到片段文件');
       if (!mounted) return;
@@ -591,7 +856,7 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
         ),
       );
       if (!mounted) return;
-      if (_start == start && _end == end) {
+      if (_rangeKeyFor(_keptRanges) == savedKey) {
         setState(() => _justSavedPath = path);
       }
       await _refreshClips();
@@ -612,12 +877,12 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _HelpTip(
-              icon: Icons.open_with_rounded,
-              text: '拖动波形两端的把手，调整片段的开始和结束位置。',
+              icon: Icons.content_cut_rounded,
+              text: '点按波形移动红色播放头，再点「分割」把录音在播放头处切开，然后选中不需要的片段并删除。',
             ),
             _HelpTip(
-              icon: Icons.touch_app_outlined,
-              text: '点按波形移动播放头；拖动选区内部可以整体移动范围。',
+              icon: Icons.open_with_rounded,
+              text: '拖动波形两端的把手，微调当前片段的开始和结束位置。',
             ),
             _HelpTip(
               icon: Icons.my_location_rounded,
@@ -625,11 +890,11 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
             ),
             _HelpTip(
               icon: Icons.repeat_rounded,
-              text: '试听时打开「循环」，选区会反复播放，方便听准边界。',
+              text: '试听时会自动跳过已删除的部分，打开「循环」可反复听准边界。',
             ),
             _HelpTip(
               icon: Icons.save_alt_rounded,
-              text: '保存后片段会成为一条新录音出现在本地列表中，原录音不会被修改。',
+              text: '保存后保留的片段会拼接成一条新录音出现在本地列表中，原录音不会被修改。',
             ),
           ],
         ),
@@ -658,9 +923,24 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     return _snapTo(Duration(milliseconds: ms));
   }
 
+  int? _segmentIndexAt(Duration t) {
+    for (var i = 0; i < _segments.length; i++) {
+      final segment = _segments[i];
+      if (t >= segment.start && t <= segment.end) return i;
+    }
+    return null;
+  }
+
   void _onWaveformTap(double dx, double width) {
     if (!_selectionReady) return;
-    unawaited(_seekPlayhead(_timeAt(dx, width), fromScrub: true));
+    final t = _timeAt(dx, width);
+    if (_segments.length > 1) {
+      final hit = _segmentIndexAt(t);
+      if (hit != null && hit != _selectedIndex) {
+        setState(() => _selectedIndex = hit);
+      }
+    }
+    unawaited(_seekPlayhead(t, fromScrub: true));
   }
 
   double? _downX;
@@ -671,18 +951,37 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     // (already past the touch slop), so classify the gesture from the
     // original pointer-down position instead.
     final startDx = _downX ?? dx;
-    final startX = _frac(_start) * width;
-    final endX = _frac(_end) * width;
-    const handleZone = 30.0;
-    final nearStart = (startDx - startX).abs();
-    final nearEnd = (startDx - endX).abs();
-    if (nearStart <= handleZone || nearEnd <= handleZone) {
-      _dragMode = nearStart <= nearEnd ? _DragMode.start : _DragMode.end;
-      HapticFeedback.selectionClick();
-    } else if (startDx >= startX && startDx <= endX) {
-      _dragMode = _DragMode.move;
-      _dragAnchor = _timeAt(startDx, width);
-      _dragStart = _start;
+    final active = _activeSegment;
+    if (active != null && !active.deleted) {
+      final startX = _frac(active.start) * width;
+      final endX = _frac(active.end) * width;
+      const handleZone = 30.0;
+      final nearStart = (startDx - startX).abs();
+      final nearEnd = (startDx - endX).abs();
+      if (nearStart <= handleZone || nearEnd <= handleZone) {
+        _dragMode = nearStart <= nearEnd ? _DragMode.start : _DragMode.end;
+        HapticFeedback.selectionClick();
+      } else if (startDx >= startX && startDx <= endX) {
+        final index = _selectedIndex.clamp(0, _segments.length - 1);
+        final bounds = _boundsFor(index);
+        final hasRoomToMove =
+            active.start > bounds.minStart || active.end < bounds.maxEnd;
+        if (hasRoomToMove) {
+          _dragMode = _DragMode.move;
+          _dragAnchor = _timeAt(startDx, width);
+          _dragStart = active.start;
+        } else {
+          _dragMode = _DragMode.scrub;
+          if (_audition == _Audition.selection) {
+            _setPlayingAudition(_Audition.full);
+          }
+        }
+      } else {
+        _dragMode = _DragMode.scrub;
+        if (_audition == _Audition.selection) {
+          _setPlayingAudition(_Audition.full);
+        }
+      }
     } else {
       _dragMode = _DragMode.scrub;
       if (_audition == _Audition.selection) {
@@ -862,6 +1161,16 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
 
   Widget _buildWaveformCard() {
     final total = _totalOrZero;
+    final painterSegments = [
+      for (var i = 0; i < _segments.length; i++)
+        _PainterSegment(
+          startFrac: _frac(_segments[i].start),
+          endFrac: _frac(_segments[i].end),
+          deleted: _segments[i].deleted,
+          selected: i == _selectedIndex,
+        ),
+    ];
+
     return SurfaceCard(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
       child: Column(
@@ -876,7 +1185,7 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
               child: LayoutBuilder(
                 builder: (context, constraints) {
                   final width = constraints.maxWidth;
-                  final waveformHeight = 104.0;
+                  const waveformHeight = 104.0;
                   return Listener(
                     behavior: HitTestBehavior.opaque,
                     onPointerDown: (details) =>
@@ -902,8 +1211,7 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
                             child: CustomPaint(
                               painter: _WaveformPainter(
                                 peaks: _peaks,
-                                startFrac: _frac(_start),
-                                endFrac: _frac(_end),
+                                segments: painterSegments,
                                 playheadFrac: _frac(_playhead),
                                 highlights: _highlights,
                                 totalMs: total.inMilliseconds,
@@ -936,7 +1244,7 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                Text('00:00.0', style: _rulerStyle),
+                                const Text('00:00.0', style: _rulerStyle),
                                 if (_total != null)
                                   Text(_fmt(total ~/ 2), style: _rulerStyle),
                                 Text(
@@ -954,13 +1262,21 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
               ),
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 10),
+          _buildCutToolbar(),
+          if (_segments.length > 1) ...[
+            const SizedBox(height: 10),
+            _buildSegmentStrip(),
+          ],
+          const SizedBox(height: 8),
           Text(
             _peaksLoading
                 ? '正在生成波形…'
                 : _peaks == null
-                ? '波形生成失败，仍可拖动把手或用步进按钮选择范围'
-                : '拖动两端把手调整范围 · 点按波形移动播放头 · 拖动选区整体移动',
+                ? '波形生成失败，仍可拖动把手、分割片段或用步进按钮选择范围'
+                : _segments.length > 1
+                ? '点选片段切换 · 拖动两端把手微调 · 点按播放头位置可继续分割'
+                : '点按波形移动播放头 · 点「分割」切开后可删除不需要的片段 · 拖动把手调整范围',
             style: const TextStyle(
               fontSize: 12,
               color: AppColors.textSecondary,
@@ -968,6 +1284,144 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildCutToolbar() {
+    final activeDeleted = _activeIsDeleted;
+    return Row(
+      children: [
+        Expanded(
+          child: OutlinedButton.icon(
+            key: const ValueKey('clip-split-button'),
+            onPressed: _canSplit ? _splitAtPlayhead : null,
+            icon: const Icon(Icons.content_cut_rounded, size: 17),
+            label: const FittedBox(fit: BoxFit.scaleDown, child: Text('分割')),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 42),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              foregroundColor: AppColors.accent,
+              side: BorderSide(
+                color: _canSplit
+                    ? AppColors.accent.withValues(alpha: 0.45)
+                    : AppColors.border,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: activeDeleted
+              ? OutlinedButton.icon(
+                  key: const ValueKey('clip-restore-segment-button'),
+                  onPressed: _restoreSelectedSegment,
+                  icon: const Icon(Icons.restore_rounded, size: 18),
+                  label: const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text('恢复此段'),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 42),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    foregroundColor: AppColors.accent,
+                    side: BorderSide(
+                      color: AppColors.accent.withValues(alpha: 0.45),
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                )
+              : OutlinedButton.icon(
+                  key: const ValueKey('clip-delete-segment-button'),
+                  onPressed: _canDeleteSelected ? _deleteSelectedSegment : null,
+                  icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                  label: const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text('删除此段'),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 42),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    foregroundColor: AppColors.coral,
+                    side: BorderSide(
+                      color: _canDeleteSelected
+                          ? AppColors.coral.withValues(alpha: 0.45)
+                          : AppColors.border,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                ),
+        ),
+        if (_undoStack.isNotEmpty) ...[
+          const SizedBox(width: 4),
+          IconButton(
+            key: const ValueKey('clip-undo-button'),
+            tooltip: '撤销',
+            onPressed: _undo,
+            icon: const Icon(Icons.undo_rounded, size: 20),
+            constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildSegmentStrip() {
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        for (var i = 0; i < _segments.length; i++)
+          _buildSegmentChip(i, _segments[i]),
+      ],
+    );
+  }
+
+  Widget _buildSegmentChip(int index, _ClipSegment segment) {
+    final selected = index == _selectedIndex;
+    final deleted = segment.deleted;
+    final bgColor = deleted
+        ? (selected
+              ? AppColors.coral.withValues(alpha: 0.16)
+              : AppColors.bgElevated)
+        : (selected ? AppColors.accentSoft : AppColors.bgElevated);
+    final borderColor = deleted
+        ? (selected ? AppColors.coral : AppColors.border)
+        : (selected ? AppColors.accent : AppColors.border);
+    final textColor = deleted
+        ? (selected ? AppColors.coral : AppColors.textMuted)
+        : (selected ? AppColors.accent : AppColors.textPrimary);
+
+    return InkWell(
+      key: ValueKey('clip-segment-$index'),
+      borderRadius: BorderRadius.circular(999),
+      onTap: () => _selectSegment(index),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: bgColor,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: borderColor),
+        ),
+        child: Text(
+          '${index + 1} · ${_fmtShort(segment.start)}–${_fmtShort(segment.end)}'
+          '${deleted ? ' 已删' : ''}',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: textColor,
+            decoration: deleted ? TextDecoration.lineThrough : null,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
       ),
     );
   }
@@ -1013,12 +1467,13 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
   }
 
   Widget _buildReadouts() {
+    final multiSegment = _segments.length > 1;
     return Row(
       children: [
         Expanded(
           child: _ReadoutChip(
             key: const ValueKey('clip-start-readout'),
-            label: '起点',
+            label: multiSegment ? '本段起点' : '起点',
             value: _fmt(_start),
           ),
         ),
@@ -1026,7 +1481,7 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
         Expanded(
           child: _ReadoutChip(
             key: const ValueKey('clip-end-readout'),
-            label: '终点',
+            label: multiSegment ? '本段终点' : '终点',
             value: _fmt(_end),
           ),
         ),
@@ -1034,8 +1489,8 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
         Expanded(
           child: _ReadoutChip(
             key: const ValueKey('clip-duration-readout'),
-            label: '片段时长',
-            value: _fmt(_selectionLength),
+            label: _keptRanges.length > 1 ? '保留时长' : '片段时长',
+            value: _fmt(_totalKeptDuration),
             accent: true,
           ),
         ),
@@ -1084,7 +1539,7 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
     required String keyPrefix,
     required String tooltip,
   }) {
-    final enabled = _selectionReady;
+    final enabled = _canAdjustActive;
     Widget step(String text, String key, VoidCallback? onPressed) {
       return Expanded(
         child: OutlinedButton(
@@ -1139,6 +1594,12 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
   }
 
   Widget _buildAuditionCard() {
+    final ranges = _keptRanges;
+    final subtitle = ranges.length > 1
+        ? '已保留 ${ranges.length} 段 · 共 ${_fmt(_totalKeptDuration)}'
+        : '${_fmt(ranges.isEmpty ? Duration.zero : ranges.single.start)} – '
+              '${_fmt(ranges.isEmpty ? Duration.zero : ranges.single.end)} · '
+              '共 ${_fmt(_totalKeptDuration)}';
     return SurfaceCard(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       child: Column(
@@ -1182,7 +1643,7 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
                       ),
                     ),
                     Text(
-                      '${_fmt(_start)} – ${_fmt(_end)} · 共 ${_fmt(_selectionLength)}',
+                      subtitle,
                       style: const TextStyle(
                         fontSize: 12,
                         color: AppColors.textSecondary,
@@ -1227,9 +1688,19 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
   }
 
   Widget _buildExportCard() {
-    final caption = _isFullRange
-        ? '先拖动波形两端或用步进按钮，选出要保留的部分'
-        : '将另存为一条新录音，原录音保持不变';
+    final ranges = _keptRanges;
+    final String caption;
+    if (_isFullRange) {
+      caption = _segments.length > 1
+          ? '选中不需要的片段并删除，或拖动两端把手调整范围'
+          : '先拖动波形两端、用步进按钮，或点「分割」后删除不需要的部分';
+    } else if (_totalKeptDuration < _minimum) {
+      caption = '保留的片段总时长至少需要 1 秒';
+    } else if (ranges.length > 1) {
+      caption = '将拼接保留的 ${ranges.length} 段另存为新录音，原录音保持不变';
+    } else {
+      caption = '将另存为一条新录音，原录音保持不变';
+    }
     return SurfaceCard(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -1323,7 +1794,9 @@ class _AudioClipEditorScreenState extends State<AudioClipEditorScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   subtitle: Text(
-                    '${_fmt(_clips[i].start)} – ${_fmt(_clips[i].end)} · ${_fmt(_clips[i].duration)}',
+                    _clips[i].segmentCount > 1
+                        ? '${_clips[i].segmentCount} 段拼接 · ${_fmt(_clips[i].duration)}'
+                        : '${_fmt(_clips[i].start)} – ${_fmt(_clips[i].end)} · ${_fmt(_clips[i].duration)}',
                     style: const TextStyle(
                       fontFeatures: [FontFeature.tabularFigures()],
                     ),
@@ -1419,11 +1892,35 @@ class _HelpTip extends StatelessWidget {
   }
 }
 
+class _PainterSegment {
+  const _PainterSegment({
+    required this.startFrac,
+    required this.endFrac,
+    required this.deleted,
+    required this.selected,
+  });
+
+  final double startFrac;
+  final double endFrac;
+  final bool deleted;
+  final bool selected;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _PainterSegment &&
+      startFrac == other.startFrac &&
+      endFrac == other.endFrac &&
+      deleted == other.deleted &&
+      selected == other.selected;
+
+  @override
+  int get hashCode => Object.hash(startFrac, endFrac, deleted, selected);
+}
+
 class _WaveformPainter extends CustomPainter {
   _WaveformPainter({
     required this.peaks,
-    required this.startFrac,
-    required this.endFrac,
+    required this.segments,
     required this.playheadFrac,
     required this.highlights,
     required this.totalMs,
@@ -1431,8 +1928,7 @@ class _WaveformPainter extends CustomPainter {
   });
 
   final List<double>? peaks;
-  final double startFrac;
-  final double endFrac;
+  final List<_PainterSegment> segments;
   final double playheadFrac;
   final List<int> highlights;
   final int totalMs;
@@ -1444,21 +1940,49 @@ class _WaveformPainter extends CustomPainter {
     final height = size.height;
     if (width <= 0 || height <= 0) return;
     final midY = height / 2;
+    final multi = segments.length > 1;
 
     if (showSelection) {
-      final selectionPaint = Paint()
-        ..color = AppColors.accent.withValues(alpha: 0.08);
-      canvas.drawRect(
-        Rect.fromLTRB(startFrac * width, 0, endFrac * width, height),
-        selectionPaint,
-      );
+      for (final seg in segments) {
+        final left = seg.startFrac * width;
+        final right = seg.endFrac * width;
+        if (right <= left) continue;
+        final rect = Rect.fromLTRB(left, 0, right, height);
+        if (seg.deleted) {
+          canvas.drawRect(
+            rect,
+            Paint()
+              ..color = AppColors.coral.withValues(
+                alpha: seg.selected ? 0.12 : 0.06,
+              ),
+          );
+          if (seg.selected) {
+            canvas.drawRect(
+              rect.deflate(1),
+              Paint()
+                ..color = AppColors.coral.withValues(alpha: 0.45)
+                ..style = PaintingStyle.stroke
+                ..strokeWidth = 1.5,
+            );
+          }
+        } else {
+          canvas.drawRect(
+            rect,
+            Paint()
+              ..color = AppColors.accent.withValues(
+                alpha: multi && seg.selected ? 0.14 : 0.08,
+              ),
+          );
+        }
+      }
     }
 
     // Bars.
-    final slotWidth = 5.0;
+    const slotWidth = 5.0;
     final barCount = math.max(1, (width / slotWidth).floor());
     final barWidth = math.max(1.5, slotWidth * 0.55);
     final insidePaint = Paint()..color = AppColors.accent;
+    final deletedPaint = Paint()..color = const Color(0xFFD9C7CA);
     final outsidePaint = Paint()..color = const Color(0xFFC3CEDD);
     final sourcePeaks = peaks;
     for (var i = 0; i < barCount; i++) {
@@ -1482,9 +2006,15 @@ class _WaveformPainter extends CustomPainter {
         amplitude = peak;
       }
       final barHeight = math.max(3.0, amplitude * height * 0.92);
-      final inside =
-          showSelection && centerFrac >= startFrac && centerFrac <= endFrac;
-      final paint = inside ? insidePaint : outsidePaint;
+      Paint paint = outsidePaint;
+      if (showSelection) {
+        for (final seg in segments) {
+          if (centerFrac >= seg.startFrac && centerFrac <= seg.endFrac) {
+            paint = seg.deleted ? deletedPaint : insidePaint;
+            break;
+          }
+        }
+      }
       final x = i * slotWidth + (slotWidth - barWidth) / 2;
       final rect = RRect.fromRectAndRadius(
         Rect.fromCenter(
@@ -1495,6 +2025,21 @@ class _WaveformPainter extends CustomPainter {
         const Radius.circular(2),
       );
       canvas.drawRRect(rect, paint);
+    }
+
+    // Subtle strikethrough line across deleted segments.
+    if (showSelection) {
+      final strikePaint = Paint()
+        ..color = AppColors.coral.withValues(alpha: 0.45)
+        ..strokeWidth = 1.5;
+      for (final seg in segments) {
+        if (!seg.deleted) continue;
+        canvas.drawLine(
+          Offset(seg.startFrac * width, midY),
+          Offset(seg.endFrac * width, midY),
+          strikePaint,
+        );
+      }
     }
 
     // Hardware highlight ticks.
@@ -1509,7 +2054,22 @@ class _WaveformPainter extends CustomPainter {
 
     if (!showSelection) return;
 
-    // Handles.
+    // Non-active segment cut boundaries.
+    if (multi) {
+      final dividerPaint = Paint()
+        ..color = AppColors.accent.withValues(alpha: 0.5)
+        ..strokeWidth = 1.5;
+      for (final seg in segments) {
+        if (seg.selected) continue;
+        for (final edge in [seg.startFrac, seg.endFrac]) {
+          if (edge <= 0 || edge >= 1) continue;
+          final x = edge * width;
+          canvas.drawLine(Offset(x, 0), Offset(x, height), dividerPaint);
+        }
+      }
+    }
+
+    // Active segment handles (only when kept).
     void drawHandle(double frac) {
       final x = frac * width;
       final linePaint = Paint()
@@ -1530,8 +2090,12 @@ class _WaveformPainter extends CustomPainter {
       );
     }
 
-    drawHandle(startFrac);
-    drawHandle(endFrac);
+    for (final seg in segments) {
+      if (seg.selected && !seg.deleted) {
+        drawHandle(seg.startFrac);
+        drawHandle(seg.endFrac);
+      }
+    }
 
     // Playhead.
     final playheadX = playheadFrac * width;
@@ -1552,12 +2116,18 @@ class _WaveformPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _WaveformPainter old) =>
-      old.peaks != peaks ||
-      old.startFrac != startFrac ||
-      old.endFrac != endFrac ||
-      old.playheadFrac != playheadFrac ||
-      old.highlights != highlights ||
-      old.totalMs != totalMs ||
-      old.showSelection != showSelection;
+  bool shouldRepaint(covariant _WaveformPainter old) {
+    if (old.peaks != peaks ||
+        old.playheadFrac != playheadFrac ||
+        old.highlights != highlights ||
+        old.totalMs != totalMs ||
+        old.showSelection != showSelection ||
+        old.segments.length != segments.length) {
+      return true;
+    }
+    for (var i = 0; i < segments.length; i++) {
+      if (old.segments[i] != segments[i]) return true;
+    }
+    return false;
+  }
 }

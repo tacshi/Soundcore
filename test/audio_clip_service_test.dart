@@ -374,4 +374,93 @@ void main() {
       '片段_00m00s-00m05s',
     );
   });
+
+  test(
+    'multi-range WAV splicing removes deleted middle and records segment metadata',
+    () async {
+      final source = await writeRampWav(
+        dir,
+        '100_会议.wav',
+        sampleAt: (frame) => 1000,
+      );
+      final result = await AudioClipService.createClipFromRanges(
+        sourcePath: source.path,
+        ranges: const [
+          AudioClipRange(start: Duration.zero, end: Duration(seconds: 3)),
+          AudioClipRange(
+            start: Duration(seconds: 6),
+            end: Duration(seconds: 10),
+          ),
+        ],
+        sourceFileId: 100,
+        sourceLabel: '会议',
+      );
+
+      expect(result.path, endsWith('.wav'));
+      expect(p.basename(result.path), contains('会议_片段_2段_00m07s'));
+      expect(result.ranges, hasLength(2));
+      expect(result.duration, const Duration(seconds: 7));
+      expect(await AudioDuration.read(result.path), const Duration(seconds: 7));
+
+      final samples = readWavSamples(File(result.path));
+      expect(samples.length, 7000);
+      // Splice boundary fades out then back in to avoid clicks.
+      final splice = result.ranges.first.duration.inMilliseconds;
+      expect(samples[splice - 1].abs(), lessThan(500));
+      expect(samples[splice].abs(), lessThan(500));
+      expect(samples[1500], 1000);
+      expect(samples[5000], 1000);
+
+      final clips = await AudioClipService.listClips(
+        directory: dir,
+        sourceFileId: 100,
+      );
+      expect(clips, hasLength(1));
+      expect(clips.single.segmentCount, 2);
+      expect(clips.single.duration, const Duration(seconds: 7));
+    },
+  );
+
+  test(
+    'multi-range raw Opus splicing works with decoder and raw fallback',
+    () async {
+      final source = File('${dir.path}/100.opus');
+      await source.writeAsBytes(rawOpusFrames(500), flush: true);
+
+      final fallback = await AudioClipService.createClipFromRanges(
+        sourcePath: source.path,
+        ranges: const [
+          AudioClipRange(start: Duration.zero, end: Duration(seconds: 2)),
+          AudioClipRange(
+            start: Duration(seconds: 5),
+            end: Duration(seconds: 8),
+          ),
+        ],
+        decoderFactory: (_) => _UnavailableDecoder(),
+      );
+      expect(fallback.path, endsWith('.opus'));
+      expect(await File(fallback.path).length(), 250 * OggOpus.frameSize);
+      expect(
+        await AudioDuration.read(fallback.path),
+        const Duration(seconds: 5),
+      );
+
+      final decoded = await AudioClipService.createClipFromRanges(
+        sourcePath: source.path,
+        ranges: const [
+          AudioClipRange(start: Duration.zero, end: Duration(seconds: 2)),
+          AudioClipRange(
+            start: Duration(seconds: 5),
+            end: Duration(seconds: 8),
+          ),
+        ],
+        decoderFactory: (_) => _ConstantDecoder(),
+      );
+      expect(decoded.path, endsWith('.wav'));
+      expect(
+        await AudioDuration.read(decoded.path),
+        const Duration(seconds: 5),
+      );
+    },
+  );
 }

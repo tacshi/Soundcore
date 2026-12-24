@@ -14,6 +14,7 @@ import '../../state/recorder_controller.dart';
 import '../../theme/app_theme.dart';
 import '../widgets/inline_player.dart';
 import '../widgets/scan_sheet.dart';
+import '../widgets/widgets.dart';
 import 'audio_clip_editor_screen.dart';
 import 'files_screen.dart';
 
@@ -114,7 +115,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
     if (path == null || recording.audioLocked) return;
     final label = await showDialog<String>(
       context: context,
-      builder: (_) => _NameDialog(
+      builder: (_) => NameDialog(
         title: '重命名录音',
         label: '录音名称',
         initialName: ExportCatalog.editableLabelFromPath(path),
@@ -247,7 +248,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
     if (speaker == null || !mounted) return;
     final name = await showDialog<String>(
       context: context,
-      builder: (_) => _NameDialog(
+      builder: (_) => NameDialog(
         title: '重命名说话人',
         label: '说话人姓名',
         initialName: speaker.displayLabel,
@@ -588,20 +589,33 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
       bottomNavigationBar: recording.live || recording.audioLocked
           ? _LiveControls(recording: recording)
           : fileReady
-          ? Material(
-              color: AppColors.bgCard,
-              child: SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                  child: Center(
-                    heightFactor: 1,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 720),
-                      child: InlinePlayer(
-                        path: recording.path!,
-                        fileId: recording.reference.fileId,
-                        onClip: () => _openClipEditor(recording),
+          ? DecoratedBox(
+              decoration: const BoxDecoration(
+                color: AppColors.bgCard,
+                border: Border(top: BorderSide(color: AppColors.border)),
+                boxShadow: [
+                  BoxShadow(
+                    color: Color(0x0A0F172A),
+                    blurRadius: 12,
+                    offset: Offset(0, -2),
+                  ),
+                ],
+              ),
+              child: Material(
+                color: Colors.transparent,
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
+                    child: Center(
+                      heightFactor: 1,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 720),
+                        child: InlinePlayer(
+                          path: recording.path!,
+                          fileId: recording.reference.fileId,
+                          onClip: () => _openClipEditor(recording),
+                        ),
                       ),
                     ),
                   ),
@@ -1251,67 +1265,6 @@ class _ProcessingStatus extends StatelessWidget {
       ),
     );
   }
-}
-
-class _NameDialog extends StatefulWidget {
-  const _NameDialog({
-    required this.title,
-    required this.label,
-    required this.initialName,
-    required this.maxLength,
-    required this.validate,
-    this.inputKey,
-  });
-  final String title;
-  final String label;
-  final String initialName;
-  final int maxLength;
-  final String Function(String) validate;
-  final Key? inputKey;
-  @override
-  State<_NameDialog> createState() => _NameDialogState();
-}
-
-class _NameDialogState extends State<_NameDialog> {
-  late final _input = TextEditingController(text: widget.initialName);
-  String? _error;
-  @override
-  void dispose() {
-    _input.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    try {
-      Navigator.pop(context, widget.validate(_input.text));
-    } on ArgumentError catch (error) {
-      setState(() => _error = error.message?.toString());
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.title),
-    content: TextField(
-      key: widget.inputKey,
-      controller: _input,
-      autofocus: true,
-      maxLength: widget.maxLength,
-      decoration: InputDecoration(
-        labelText: widget.label,
-        errorText: _error,
-        counterText: '',
-      ),
-      onSubmitted: (_) => _submit(),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
-      ),
-      FilledButton(onPressed: _submit, child: const Text('保存')),
-    ],
-  );
 }
 
 class _TranslationDialog extends StatefulWidget {

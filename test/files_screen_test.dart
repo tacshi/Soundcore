@@ -426,6 +426,92 @@ void main() {
       expect(await File(paths.last).readAsString(), '张三：第一行\n张三：第二行');
     },
   );
+
+  testWidgets(
+    'local selection toolbar places rename left of save and renames a single selected item',
+    (tester) async {
+      const pathA = '/tmp/1783917051_旧名.wav';
+      const pathB = '/tmp/1783917052_第二条.wav';
+      final c = _RenameTrackingController()
+        ..connected = true
+        ..exportedPaths = [pathA, pathB]
+        ..files = [OfflineFileEntry(fileId: 1783917051, sizeBytes: 160)];
+      addTearDown(c.dispose);
+
+      await pumpFiles(tester, c);
+      await tester.longPress(
+        find.byKey(const ValueKey('recording-row-$pathA')),
+      );
+      await tester.pumpAndSettle();
+
+      final renameBtn = iconButton('重命名');
+      final saveBtn = iconButton('保存所选');
+      expect(renameBtn, findsOneWidget);
+      expect(tester.widget<IconButton>(renameBtn).onPressed, isNotNull);
+      expect(
+        tester.getCenter(renameBtn).dx,
+        lessThan(tester.getCenter(saveBtn).dx),
+      );
+      expect(
+        tester.getCenter(renameBtn).dy,
+        closeTo(tester.getCenter(saveBtn).dy, 1),
+      );
+
+      // Selecting a second item disables rename until only 1 item is selected.
+      await tester.tap(find.byKey(const ValueKey('recording-row-$pathB')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<IconButton>(renameBtn).onPressed, isNull);
+
+      // Deselecting the second item re-enables rename and renames the first.
+      await tester.tap(find.byKey(const ValueKey('recording-row-$pathB')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<IconButton>(renameBtn).onPressed, isNotNull);
+
+      await tester.tap(renameBtn);
+      await tester.pumpAndSettle();
+      expect(find.text('重命名录音'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('local-rename-input')),
+        '新名称',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '保存'));
+      await tester.pumpAndSettle();
+
+      expect(c.renamedCalls, [(pathA, '新名称')]);
+      // Selection mode closes cleanly after a successful rename.
+      expect(
+        find.byKey(const ValueKey('recording-selection-toolbar')),
+        findsNothing,
+      );
+
+      // Device tab does not show a rename button.
+      await tester.tap(find.text('设备端 (1)'));
+      await tester.pumpAndSettle();
+      await tester.longPress(
+        find.byKey(const ValueKey('device-recording-row-1783917051')),
+      );
+      await tester.pumpAndSettle();
+      expect(iconButton('重命名'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+class _RenameTrackingController extends RecorderController {
+  _RenameTrackingController() : super(loadPersistedState: false);
+
+  final renamedCalls = <(String, String)>[];
+
+  @override
+  Future<String> renameLocalExport(String path, String label) async {
+    renamedCalls.add((path, label));
+    final updated = '/tmp/1783917051_$label.wav';
+    exportedPaths = [
+      for (final item in exportedPaths) item == path ? updated : item,
+    ];
+    notifyListeners();
+    return updated;
+  }
 }
 
 class _TrackingRecorderController extends RecorderController {

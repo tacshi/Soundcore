@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../ai/stt_types.dart';
 import '../../protocol/models.dart';
+import '../../state/export_catalog.dart';
 import '../../state/recorder_controller.dart';
 import '../recording_navigation.dart';
 import '../../theme/app_theme.dart';
@@ -167,6 +168,9 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
   bool _selecting = false;
   bool _saving = false;
   bool _deleting = false;
+  bool _renaming = false;
+
+  bool get _busy => _saving || _deleting || _renaming;
 
   void _toggleSelecting() {
     setState(() {
@@ -175,8 +179,53 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
     });
   }
 
+  Future<void> _renameSelected(BuildContext context) async {
+    if (_selected.length != 1 || _busy) return;
+    final path = _selected.single;
+    final label = await showDialog<String>(
+      context: context,
+      builder: (_) => NameDialog(
+        title: '重命名录音',
+        label: '录音名称',
+        initialName: ExportCatalog.editableLabelFromPath(path),
+        maxLength: 100,
+        inputKey: const ValueKey('local-rename-input'),
+        validate: (value) {
+          ExportCatalog.renamedFileName(path, value);
+          return value.trim();
+        },
+      ),
+    );
+    if (label == null || !context.mounted) return;
+
+    setState(() => _renaming = true);
+    try {
+      await context.read<RecorderController>().renameLocalExport(path, label);
+      if (!context.mounted) return;
+      setState(() {
+        _selecting = false;
+        _selected.clear();
+      });
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已重命名')));
+    } on StateError catch (error) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('无法重命名，请检查名称后重试')));
+    } finally {
+      if (mounted) setState(() => _renaming = false);
+    }
+  }
+
   Future<void> _saveSelected(BuildContext context) async {
-    if (_selected.isEmpty || _saving) return;
+    if (_selected.isEmpty || _busy) return;
     setState(() => _saving = true);
     try {
       final paths = await context
@@ -215,7 +264,7 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
   }
 
   Future<void> _deleteSelected(BuildContext context) async {
-    if (_selected.isEmpty || _saving || _deleting) return;
+    if (_selected.isEmpty || _busy) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -277,19 +326,24 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
             allSelected:
                 selectablePaths.isNotEmpty &&
                 _selected.length == selectablePaths.length,
+            showRename: true,
+            renaming: _renaming,
             saving: _saving,
             saveLabel: _saving ? '保存中…' : '保存所选',
-            onSelectAll: _saving || _deleting || selectablePaths.isEmpty
+            onSelectAll: _busy || selectablePaths.isEmpty
                 ? null
                 : () => setState(() => _selected.addAll(selectablePaths)),
-            onClear: _saving || _deleting || _selected.isEmpty
+            onClear: _busy || _selected.isEmpty
                 ? null
                 : () => setState(_selected.clear),
-            onCancel: _saving || _deleting ? null : _toggleSelecting,
-            onSave: _selected.isEmpty || _saving || _deleting
+            onCancel: _busy ? null : _toggleSelecting,
+            onRename: _selected.length != 1 || _busy
+                ? null
+                : () => _renameSelected(context),
+            onSave: _selected.isEmpty || _busy
                 ? null
                 : () => _saveSelected(context),
-            onDelete: _selected.isEmpty || _saving || _deleting
+            onDelete: _selected.isEmpty || _busy
                 ? null
                 : () => _deleteSelected(context),
             deleting: _deleting,
@@ -300,8 +354,7 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
             onRefresh: c.refreshLocalFiles,
             notificationPredicate: (notification) =>
                 !_selecting &&
-                !_saving &&
-                !_deleting &&
+                !_busy &&
                 !c.isLiveSession &&
                 !c.isExporting &&
                 !c.needsWifiJoin &&
@@ -328,14 +381,14 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
                         path: path,
                         selecting: _selecting,
                         selected: _selected.contains(path),
-                        onSelected: _saving || _deleting || !selectable(path)
+                        onSelected: _busy || !selectable(path)
                             ? null
                             : () => setState(() {
                                 if (!_selected.add(path)) {
                                   _selected.remove(path);
                                 }
                               }),
-                        onLongPress: _saving || _deleting || !selectable(path)
+                        onLongPress: _busy || !selectable(path)
                             ? null
                             : () {
                                 HapticFeedback.selectionClick();
@@ -359,6 +412,9 @@ class _SelectionToolbar extends StatelessWidget {
     required this.count,
     required this.saveLabel,
     required this.allSelected,
+    this.showRename = false,
+    this.renaming = false,
+    this.onRename,
     this.onSelectAll,
     this.onClear,
     this.onCancel,
@@ -370,6 +426,9 @@ class _SelectionToolbar extends StatelessWidget {
   final int count;
   final String saveLabel;
   final bool allSelected;
+  final bool showRename;
+  final bool renaming;
+  final VoidCallback? onRename;
   final VoidCallback? onSelectAll;
   final VoidCallback? onClear;
   final VoidCallback? onCancel;
@@ -436,6 +495,15 @@ class _SelectionToolbar extends StatelessWidget {
               ),
             ),
           ),
+          if (showRename)
+            IconButton(
+              tooltip: renaming ? '重命名中…' : '重命名',
+              style: iconButtonStyle,
+              onPressed: onRename,
+              icon: renaming
+                  ? _progress()
+                  : const Icon(Icons.drive_file_rename_outline_rounded),
+            ),
           IconButton(
             tooltip: saveLabel,
             style: iconButtonStyle,
