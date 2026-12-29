@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:anker_recorder/ble/ble_service.dart';
+import 'package:anker_recorder/crypto/device_crypto.dart';
 import 'package:anker_recorder/protocol/frame.dart';
 import 'package:anker_recorder/protocol/models.dart';
 import 'package:anker_recorder/state/recorder_controller.dart';
@@ -30,8 +32,13 @@ void main() {
             wifiSoftApStartupDelay: Duration.zero,
           )
           ..connected = true
-          ..encryptReady = true
-          ..phase = AppPhase.ready;
+          ..phase = AppPhase.ready
+          ..streamQuietWindow = const Duration(milliseconds: 40)
+          ..streamQuietPollInterval = const Duration(milliseconds: 10);
+    final hsOk = await controller.establishEncryptSession(
+      mtuWaitTimeout: Duration.zero,
+    );
+    expect(hsOk, isTrue);
   });
 
   tearDown(() async {
@@ -269,6 +276,14 @@ class _Ble extends BleService {
   final failDownloads = <int>{};
   int wifiConfigRequests = 0;
 
+  final _devKeyPair = DeviceCrypto.generateKeyPair();
+  final _nonce = Uint8List.fromList(List.generate(16, (i) => i + 1));
+  final _sessionNonce = Uint8List.fromList(List.generate(16, (i) => 50 + i));
+  final _fileKey = Uint8List.fromList(
+    List.generate(32, (i) => (3 * i + 7) & 0xFF),
+  );
+  Uint8List? _sessionKey;
+
   // The list reports 20 units per frame; finish() sends one 160-byte frame.
   void filePage(List<int> ids, {int listSize = 20}) {
     final data = ByteData(2 + ids.length * 12)
@@ -300,8 +315,34 @@ class _Ble extends BleService {
     ),
   );
 
+  Uint8List _buildHead(int fileId) {
+    final plain = Uint8List.fromList([
+      ...utf8.encode(DeviceCrypto.fileKeyMagic),
+      ..._fileKey,
+    ]);
+    final enc = DeviceCrypto.aesCtrDecrypt(
+      data: plain,
+      key: _sessionKey!,
+      iv: _sessionNonce,
+    )!;
+    final raw = Uint8List(97);
+    raw.setRange(9, 13, u32Le(fileId));
+    raw.setRange(13, 17, u32Le(166));
+    raw.setRange(17, 33, _nonce);
+    raw.setRange(33, 79, enc);
+    raw.setRange(79, 95, _sessionNonce);
+    return raw;
+  }
+
   void finish() {
-    final raw = Uint8List(175)..fillRange(14, 174, 1);
+    final plain = Uint8List(160)
+      ..fillRange(1, 160, 0x55)
+      ..[0] = 0xBC;
+    final enc = AesCtrStreamDecrypt(
+      fileKey: _fileKey,
+      nonce: _nonce,
+    ).decryptChunk(plain, 0)!;
+    final raw = Uint8List(175)..setRange(14, 174, enc);
     _emit(0x08, raw);
     _emit(0x0A, Uint8List(10));
   }
@@ -328,7 +369,30 @@ class _Ble extends BleService {
   bool get isConnected => true;
   @override
   Future<void> writeCommand(List<int> frame) async {
-    if (frame[5] == 0x1A && frame[6] == 0x10) {
+    if (frame[5] == 0x2E && frame[6] == 0x01) {
+      final appPub = Uint8List.fromList(frame.sublist(9, 9 + 65));
+      final shared = DeviceCrypto.computeSharedSecret(
+        _devKeyPair.privateKey,
+        appPub,
+      )!;
+      _sessionKey = DeviceCrypto.deriveBindingKey(shared);
+      final payload = [..._devKeyPair.publicKey, ...shared];
+      final total = 10 + payload.length;
+      final body = <int>[
+        0x09,
+        0xFF,
+        0x00,
+        0x00,
+        0x01,
+        0x2E,
+        0x01,
+        total & 0xFF,
+        (total >> 8) & 0xFF,
+        ...payload,
+      ];
+      final raw = Uint8List.fromList([...body, ProtocolFrame.checksum(body)]);
+      scheduleMicrotask(() => _packets.add(DecodedPacket.fromBytes(raw)));
+    } else if (frame[5] == 0x1A && frame[6] == 0x10) {
       // Delete payload is a bare u32 file id right after the 9-byte header.
       final id = readU32Le(Uint8List.fromList(frame), 9);
       deletes.add(id);
@@ -345,7 +409,7 @@ class _Ble extends BleService {
       final id = readU32Le(Uint8List.fromList(frame), 13);
       downloads.add(id);
       if (failDownloads.contains(id)) throw StateError('BLE request failed');
-      _emit(0x07, Uint8List(10));
+      _emit(0x07, _buildHead(id));
     } else if (frame[5] == 0x1A && frame[6] == 0x05) {
       wifiConfigRequests++;
       // Reverse-ordered IPv4 bytes at raw[9..12] (192.168.4.1) + LE port 443.

@@ -836,7 +836,7 @@ class _LiveControls extends StatelessWidget {
               if (recording.live && c.recording)
                 FilledButton.icon(
                   key: const ValueKey('pause-recording'),
-                  onPressed: c.phase == AppPhase.busy ? null : c.pauseRecord,
+                  onPressed: c.phase == AppPhase.busy ? null : c.stopRecord,
                   icon: const Icon(Icons.stop_rounded),
                   label: const Text('停止'),
                 ),

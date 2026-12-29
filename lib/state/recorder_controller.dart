@@ -24,6 +24,7 @@ import '../audio/recording_highlights.dart';
 import '../ble/ble_service.dart';
 import '../ble/ble_file_pull.dart';
 import '../ble/realtime_stream.dart';
+import '../ble/transfer_spool.dart';
 import '../crypto/btsnoop_parser.dart';
 import '../crypto/device_crypto.dart';
 import '../platform/background_playback_service.dart';
@@ -154,13 +155,18 @@ class RecorderController extends ChangeNotifier {
           _stopBatteryPoll();
           _fileListPageTimeout?.cancel();
           _loadingFileListPages = false;
+          _useLegacyFileList = false;
+          _cancelPendingControlWaiters();
           _completeFileRefresh();
           unawaited(_realtime.stop());
           realtimeState = const RealtimeStreamState();
           unawaited(_finishStreamStt());
           // Reconnect unexpected drops immediately, except for the expected
           // BLE→Wi-Fi handoff; that reconnect starts after transfer cleanup.
-          if (bound && !_explicitDisconnect && !wifiHandoff) {
+          if (bound &&
+              !_explicitDisconnect &&
+              !_userDisconnected &&
+              !wifiHandoff) {
             _resetBoundReconnectBackoff();
             unawaited(startScan());
           }
@@ -196,11 +202,13 @@ class RecorderController extends ChangeNotifier {
       write: _ble.writeCommand,
       crypto: _crypto,
       onDecryptedFrame: _onRealtimeOpusFrame,
+      onTransferActiveChanged: _onRealtimeConsumerChanged,
     );
     _blePull = BleFilePull(
       packets: _ble.packets,
       write: _ble.writeCommand,
       crypto: _crypto,
+      onTransferActiveChanged: _onBlePullConsumerChanged,
     );
     _subs.add(
       _wifi.progress.listen((p) {
@@ -2587,6 +2595,7 @@ class RecorderController extends ChangeNotifier {
   Future<void> startScan() async {
     _boundReconnectTimer?.cancel();
     _boundReconnectTimer = null;
+    _userDisconnected = false;
     _scanTimeoutTimer?.cancel();
     errorMessage = null;
     phase = AppPhase.scanning;
@@ -2651,6 +2660,7 @@ class RecorderController extends ChangeNotifier {
 
   bool get _canRetryBoundConnection =>
       bound &&
+      !_userDisconnected &&
       lastKnownDevice != null &&
       !connected &&
       phase == AppPhase.idle &&
@@ -2696,6 +2706,7 @@ class RecorderController extends ChangeNotifier {
       _recordingShortcutTimer = null;
     }
 
+    _userDisconnected = false;
     _scanTimeoutTimer?.cancel();
     errorMessage = null;
     activeDevice = d;
@@ -2729,6 +2740,9 @@ class RecorderController extends ChangeNotifier {
       // ECDH encrypt handshake so file exports can be decrypted.
       await Future<void>.delayed(const Duration(milliseconds: 300));
       await establishEncryptSession();
+      // On iOS/low-MTU restored links, a failed handshake drops the stale
+      // connection and schedules a fresh reconnect; stop setting up this link.
+      if (!connected || !_ble.isConnected) return;
       // Firmware 03.56 / 03.66+ gates 01/A6, 1A/0E, 1B/0E, and 1A/07 behind
       // 0B/8B authentication when a binding key is stored.
       if (hasAuthCredentials) {
@@ -2782,6 +2796,7 @@ class RecorderController extends ChangeNotifier {
 
   Future<void> disconnect() async {
     _explicitDisconnect = true;
+    _userDisconnected = true;
     _resetBoundReconnectBackoff();
     _scanTimeoutTimer?.cancel();
     _postBindFileRefreshTimer?.cancel();
@@ -2804,6 +2819,8 @@ class RecorderController extends ChangeNotifier {
     _crypto.resetSession();
     _crypto.clearBindSession();
     _resetAuthSessionState();
+    _useLegacyFileList = false;
+    _cancelPendingControlWaiters();
     phase = AppPhase.idle;
     statusMessage = null;
     connected = false;
@@ -2822,6 +2839,7 @@ class RecorderController extends ChangeNotifier {
   /// BLE `0x2E/0x01` ECDH handshake (Feishu `notifyEncryptFileData`).
   Future<bool> establishEncryptSession({
     Duration timeout = const Duration(seconds: 12),
+    Duration mtuWaitTimeout = const Duration(seconds: 3),
   }) async {
     if (!_ble.isConnected) return false;
     if (encryptReady && _crypto.hasSession) return true;
@@ -2835,27 +2853,46 @@ class RecorderController extends ChangeNotifier {
     phase = AppPhase.busy;
     notifyListeners();
 
+    final mtuLimit = await _ble.waitForUsableMtu(timeout: mtuWaitTimeout);
+    if (!_ble.isConnected) {
+      phase = AppPhase.idle;
+      notifyListeners();
+      return false;
+    }
+
     _encryptCompleter = Completer<bool>();
+    var handshakeFailureShouldDrop = false;
+    String? dropReason;
     try {
       final pub = _crypto.ensureKeyPair();
       // Feishu stores MAC on EncryptMessageDispatch for session storage key.
       logs = [
-        'ENCRYPT TX pub ${pub.length}B mac=$mac',
+        'ENCRYPT TX pub ${pub.length}B mac=$mac mtu=${mtuLimit ?? "?"}',
         ...logs,
       ].take(80).toList();
       await _ble.writeCommand(DeviceCommands.notifyEncryptPublicKey(pub));
       final ok = await _encryptCompleter!.future.timeout(timeout);
       encryptReady = ok;
-      statusMessage = ok ? '设备已就绪' : '设备准备失败，请重新连接';
-      phase = AppPhase.ready;
-      notifyListeners();
+      if (!ok && _ble.shouldDropOnHandshakeFailure) {
+        handshakeFailureShouldDrop = true;
+        dropReason = 'ECDH 握手失败（MTU 上限 ${mtuLimit ?? "?"}B）';
+      } else {
+        statusMessage = ok ? '设备已就绪' : '设备准备失败，请重新连接';
+        phase = AppPhase.ready;
+        notifyListeners();
+      }
       return ok;
     } on TimeoutException {
       encryptReady = false;
-      errorMessage = '设备准备超时，请重新连接';
-      statusMessage = '设备准备超时，请重新连接';
-      phase = AppPhase.ready;
-      notifyListeners();
+      if (_ble.shouldDropOnHandshakeFailure) {
+        handshakeFailureShouldDrop = true;
+        dropReason = 'ECDH 握手超时（MTU 上限 ${mtuLimit ?? "?"}B）';
+      } else {
+        errorMessage = '设备准备超时，请重新连接';
+        statusMessage = '设备准备超时，请重新连接';
+        phase = AppPhase.ready;
+        notifyListeners();
+      }
       return false;
     } catch (e) {
       encryptReady = false;
@@ -2865,6 +2902,9 @@ class RecorderController extends ChangeNotifier {
       return false;
     } finally {
       _encryptCompleter = null;
+      if (handshakeFailureShouldDrop) {
+        await forceReconnect(reason: dropReason ?? 'ECDH 握手失败');
+      }
     }
   }
 
@@ -3048,23 +3088,357 @@ class RecorderController extends ChangeNotifier {
       _send(DeviceCommands.getDeviceInfo(), label: silent ? null : '正在获取设备信息…');
 
   Timer? _batteryPollTimer;
+  Completer<DeviceInfoModel?>? _infoCompleter;
+  int _consecutiveInfoFailures = 0;
+  int _idlePollTicks = 0;
+  bool _relinking = false;
+  bool _userDisconnected = false;
+  bool _blePullActive = false;
+  bool _realtimeActive = false;
+  DateTime? _lastStreamRelinkAt;
 
-  /// Poll device info while connected so mic/case battery stay fresh.
-  /// Live 0x01/0x03 pushes are also handled, but many firmwares only update on query.
+  void _onBlePullConsumerChanged(bool active) {
+    _blePullActive = active;
+    _ble.hasActiveTransferConsumer = _blePullActive || _realtimeActive;
+  }
+
+  void _onRealtimeConsumerChanged(bool active) {
+    _realtimeActive = active;
+    _ble.hasActiveTransferConsumer = _blePullActive || _realtimeActive;
+  }
+
+  /// Forward app background/foreground state to BLE scanning so iOS background
+  /// scans filter by the D3200 service UUID (required by CoreBluetooth).
+  void setAppInBackground(bool inBackground) {
+    _ble.backgroundScan = inBackground;
+  }
+
+  /// Actively query `01/01` and await the response to detect zombie BLE links
+  /// (e.g., after macOS sleep/wake where CoreBluetooth fires no `didDisconnect`).
+  ///
+  /// Never runs while recording, live-streaming, transferring, or busy so an
+  /// active recording or transfer is never interrupted by a slow health probe.
+  Future<bool> probeDeviceHealth({
+    int reconnectAfterFailures = 2,
+    Duration timeout = const Duration(seconds: 6),
+    bool silent = true,
+  }) async {
+    if (_disposed ||
+        !connected ||
+        _relinking ||
+        recording ||
+        realtimeState.active ||
+        _liveProcessing ||
+        isWifiExportSession ||
+        _wifiExportStarting ||
+        isExporting ||
+        downloadingFileId != null ||
+        _autoTransferRunning ||
+        phase == AppPhase.busy ||
+        phase == AppPhase.connecting) {
+      return false;
+    }
+    if (!_ble.isConnected) {
+      await forceReconnect(reason: '底层蓝牙已断开');
+      return false;
+    }
+
+    if (!silent) {
+      statusMessage = '正在检查设备状态…';
+      notifyListeners();
+    }
+
+    final waiter = _infoCompleter = Completer<DeviceInfoModel?>();
+    try {
+      await _ble.writeCommand(DeviceCommands.getDeviceInfo());
+      await waiter.future.timeout(timeout);
+      _consecutiveInfoFailures = 0;
+      return true;
+    } catch (e) {
+      _consecutiveInfoFailures++;
+      logs = [
+        'HEALTH PROBE failed (#$_consecutiveInfoFailures): $e',
+        ...logs,
+      ].take(80).toList();
+      final disconnected = !_ble.isConnected;
+      if (disconnected ||
+          _consecutiveInfoFailures >=
+              (reconnectAfterFailures < 1 ? 1 : reconnectAfterFailures)) {
+        await forceReconnect(
+          reason: disconnected
+              ? '底层蓝牙已断开'
+              : '连续 $_consecutiveInfoFailures 次设备信息超时（疑似蓝牙假死）',
+        );
+      }
+      return false;
+    } finally {
+      if (identical(_infoCompleter, waiter)) {
+        _infoCompleter = null;
+      }
+    }
+  }
+
+  /// Called after macOS wake (`NSWorkspace.didWakeNotification`) or app resume.
+  /// Probes the active link with threshold 1 (immediate recovery on stale link),
+  /// refreshes files if healthy and idle, or triggers reconnect if offline.
+  Future<void> probeAfterWake({
+    Duration settleDelay = const Duration(seconds: 2),
+    Duration probeTimeout = const Duration(seconds: 6),
+  }) async {
+    if (settleDelay > Duration.zero) {
+      await Future<void>.delayed(settleDelay);
+    }
+    if (_disposed ||
+        _relinking ||
+        _userDisconnected ||
+        isWifiExportSession ||
+        _wifiExportStarting ||
+        isExporting ||
+        _ble.isConnecting ||
+        phase == AppPhase.connecting) {
+      return;
+    }
+    if (connected) {
+      if (recording || realtimeState.active || _liveProcessing) {
+        return;
+      }
+      final ok = await probeDeviceHealth(
+        reconnectAfterFailures: 1,
+        timeout: probeTimeout,
+        silent: true,
+      );
+      if (ok &&
+          !_disposed &&
+          connected &&
+          !recording &&
+          !_loadingFileListPages &&
+          !isWifiExportSession) {
+        unawaited(listFiles());
+      }
+    } else if (bound &&
+        !_userDisconnected &&
+        lastKnownDevice != null &&
+        phase == AppPhase.idle) {
+      logs = [
+        'WAKE offline bound device — reconnecting immediately',
+        ...logs,
+      ].take(80).toList();
+      _resetBoundReconnectBackoff();
+      unawaited(startScan());
+    }
+  }
+
+  /// Tear down a suspected stale BLE connection and restart reconnection.
+  Future<void> forceReconnect({
+    required String reason,
+    Duration reconnectDelay = const Duration(milliseconds: 1500),
+  }) async {
+    if (_disposed ||
+        _relinking ||
+        isWifiExportSession ||
+        _wifiExportStarting ||
+        isExporting) {
+      return;
+    }
+    _relinking = true;
+    logs = ['FORCE RECONNECT ($reason)', ...logs].take(80).toList();
+    _stopBatteryPoll();
+    _fileListPageTimeout?.cancel();
+    _loadingFileListPages = false;
+    _useLegacyFileList = false;
+    _cancelPendingControlWaiters();
+    _completeFileRefresh();
+    if (info != null) lastKnownInfo = info;
+    if (activeDevice != null) lastKnownDevice = activeDevice;
+    connected = false;
+    info = null;
+    files = [];
+    selectedFileIds.clear();
+    selecting = false;
+    recording = false;
+    _snapshotLiveText();
+    _currentRecording?.active = false;
+    _recordWireStatus = 0;
+    encryptReady = false;
+    _crypto.resetSession();
+    _crypto.clearBindSession();
+    _encryptCompleter = null;
+    _resetAuthSessionState();
+    _consecutiveInfoFailures = 0;
+    _idlePollTicks = 0;
+    phase = AppPhase.idle;
+    statusMessage = '连接已失效，正在重新连接…';
+    unawaited(_realtime.stop());
+    realtimeState = const RealtimeStreamState();
+    unawaited(_finishStreamStt());
+    notifyListeners();
+
+    try {
+      await _ble.dropConnection();
+      if (reconnectDelay > Duration.zero) {
+        await Future<void>.delayed(reconnectDelay);
+      }
+    } finally {
+      _relinking = false;
+    }
+    if (!_disposed &&
+        bound &&
+        !_explicitDisconnect &&
+        !_userDisconnected &&
+        !isWifiExportSession) {
+      _resetBoundReconnectBackoff();
+      unawaited(startScan());
+    }
+  }
+
+  /// Poll device info while connected so mic/case battery stay fresh and stale
+  /// links (no `didDisconnect` after sleep/wake) are detected and recovered.
+  /// Every ~5 minutes while idle and not recording, quietly refresh the device
+  /// file list to catch any missed `1A/0A` stop notifications.
   void _startBatteryPoll() {
     _batteryPollTimer?.cancel();
+    _idlePollTicks = 0;
     if (!connected) return;
-    _batteryPollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (!connected || !_ble.isConnected) return;
-      if (phase == AppPhase.busy || phase == AppPhase.connecting) return;
-      if (isWifiExportSession || isExporting) return;
-      unawaited(refreshInfo(silent: true));
+    _batteryPollTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_disposed || !connected || !_ble.isConnected) return;
+      if (_relinking ||
+          phase == AppPhase.busy ||
+          phase == AppPhase.connecting ||
+          isWifiExportSession ||
+          _wifiExportStarting ||
+          isExporting ||
+          downloadingFileId != null ||
+          _autoTransferRunning) {
+        return;
+      }
+      unawaited(() async {
+        final ok = await probeDeviceHealth(
+          reconnectAfterFailures: 2,
+          silent: true,
+        );
+        if (!ok || _disposed || !connected) return;
+        _idlePollTicks++;
+        if (_idlePollTicks % 10 == 0 &&
+            !recording &&
+            !_loadingFileListPages &&
+            !isWifiExportSession &&
+            !isExporting &&
+            downloadingFileId == null &&
+            !_autoTransferRunning) {
+          unawaited(listFiles());
+        }
+      }());
     });
   }
 
   void _stopBatteryPoll() {
     _batteryPollTimer?.cancel();
     _batteryPollTimer = null;
+    _idlePollTicks = 0;
+  }
+
+  @visibleForTesting
+  Duration streamQuietWindow = StreamQuietPolicy.quietWindow;
+  @visibleForTesting
+  Duration streamQuietRelinkAfter = StreamQuietPolicy.relinkAfter;
+  @visibleForTesting
+  Duration streamQuietMaxWait = const Duration(seconds: 25);
+  @visibleForTesting
+  Duration streamQuietPollInterval = const Duration(milliseconds: 250);
+
+  /// Wait until the D3200 stops streaming stray slices from a previously
+  /// cancelled BLE transfer (D3200 has no stop-transfer command). If stray
+  /// slices continue past [relinkAfter], relink BLE once with a fresh ECDH
+  /// handshake and optional `0B/8B` authentication to stop the stream.
+  Future<bool> waitForStreamQuiet({
+    bool allowRelink = true,
+    Duration? quietWindow,
+    Duration? relinkAfter,
+    Duration? maxWait,
+    Duration? pollInterval,
+  }) async {
+    final effectiveQuietWindow = quietWindow ?? streamQuietWindow;
+    final effectiveRelinkAfter = relinkAfter ?? streamQuietRelinkAfter;
+    final effectiveMaxWait = maxWait ?? streamQuietMaxWait;
+    final effectivePollInterval = pollInterval ?? streamQuietPollInterval;
+    final initialAge = _ble.straySliceAge();
+    final streamingRecently =
+        _blePull.lastAttemptMayStillBeStreaming ||
+        (initialAge != null && initialAge < effectiveQuietWindow);
+    if (!streamingRecently) return true;
+
+    final started = DateTime.now();
+    logs = [
+      'STREAM QUIET waiting for recorder slices to stop…',
+      ...logs,
+    ].take(80).toList();
+    while (!_disposed && connected && _ble.isConnected) {
+      final now = DateTime.now();
+      final step = StreamQuietPolicy.next(
+        sinceLastStray: _ble.straySliceAge(now: now),
+        listened: now.difference(started),
+        sinceRelink: _lastStreamRelinkAt == null
+            ? null
+            : now.difference(_lastStreamRelinkAt!),
+        quietWindow: effectiveQuietWindow,
+        relinkAfter: effectiveRelinkAfter,
+        maxWait: effectiveMaxWait,
+      );
+      switch (step) {
+        case StreamQuietStep.proceed:
+          _blePull.lastAttemptMayStillBeStreaming = false;
+          return true;
+        case StreamQuietStep.wait:
+          await Future<void>.delayed(effectivePollInterval);
+          continue;
+        case StreamQuietStep.relink:
+          if (!allowRelink) {
+            await Future<void>.delayed(effectivePollInterval);
+            continue;
+          }
+          _lastStreamRelinkAt = now;
+          _blePull.lastAttemptMayStillBeStreaming = false;
+          final target = activeDevice ?? lastKnownDevice;
+          if (target == null) return false;
+          logs = [
+            'STREAM QUIET relinking BLE to stop stray slices',
+            ...logs,
+          ].take(80).toList();
+          await _ble.dropConnection();
+          // A new BLE connection requires a brand-new ECDH session key and
+          // 0B/8B authentication on 03.5x/03.6x; reset the old session state
+          // before reconnecting so establishEncryptSession() never short-circuits.
+          encryptReady = false;
+          _crypto.resetSession();
+          _crypto.clearBindSession();
+          _encryptCompleter = null;
+          _resetAuthSessionState();
+          _useLegacyFileList = false;
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+          try {
+            await _ble.connect(target.id, serviceUuidHint: target.serviceUuid);
+            final hsOk = await establishEncryptSession();
+            if (!hsOk) return false;
+            if (hasAuthCredentials) {
+              final authOk = await authenticateSession();
+              if (!authOk) return false;
+            }
+            return _ble.isConnected;
+          } catch (e) {
+            connected = _ble.isConnected;
+            if (!connected) phase = AppPhase.idle;
+            logs = [
+              'STREAM QUIET relink failed: $e',
+              ...logs,
+            ].take(80).toList();
+            notifyListeners();
+            return false;
+          }
+        case StreamQuietStep.giveUp:
+          return false;
+      }
+    }
+    return false;
   }
 
   /// Called when Device tab is shown — force a fresh battery snapshot.
@@ -3098,11 +3472,138 @@ class RecorderController extends ChangeNotifier {
   Future<void> pauseRecord() async {
     final sent = await _sendChecked(
       DeviceCommands.pauseRecord(),
-      label: '正在停止录音…',
+      label: '正在暂停录音…',
     );
     if (!sent) return;
     // Optimistic; device will confirm via 0x18/0x82 status 0/2.
     _applyRecordStatus(2, source: 'app_pause');
+  }
+
+  bool _stoppingRecording = false;
+  Completer<void>? _pauseAckCompleter;
+  Completer<bool>? _stopAckCompleter;
+  Completer<int?>? _stopFileDoneCompleter;
+  Completer<bool>? _deleteAckCompleter;
+  Future<void> _deleteSerial = Future<void>.value();
+  final Set<int> _pendingDeleteVerifyIds = {};
+
+  void _cancelPendingControlWaiters() {
+    _stoppingRecording = false;
+    if (_pauseAckCompleter != null && !_pauseAckCompleter!.isCompleted) {
+      _pauseAckCompleter!.complete();
+    }
+    _pauseAckCompleter = null;
+    if (_stopAckCompleter != null && !_stopAckCompleter!.isCompleted) {
+      _stopAckCompleter!.complete(false);
+    }
+    _stopAckCompleter = null;
+    if (_stopFileDoneCompleter != null &&
+        !_stopFileDoneCompleter!.isCompleted) {
+      _stopFileDoneCompleter!.complete(null);
+    }
+    _stopFileDoneCompleter = null;
+    if (_deleteAckCompleter != null && !_deleteAckCompleter!.isCompleted) {
+      _deleteAckCompleter!.complete(false);
+    }
+    _deleteAckCompleter = null;
+    if (_infoCompleter != null && !_infoCompleter!.isCompleted) {
+      _infoCompleter!.complete(null);
+    }
+    _infoCompleter = null;
+    _pendingDeleteVerifyIds.clear();
+  }
+
+  Future<T> _runSerializedDelete<T>(Future<T> Function() action) {
+    final previous = _deleteSerial;
+    final done = Completer<void>();
+    _deleteSerial = done.future;
+    return previous.then((_) => action()).whenComplete(done.complete);
+  }
+
+  /// Fully stop and close the active recording file on the D3200.
+  ///
+  /// Hardware-verified order (firmware 04.82): send pause (`18/82 02`) first,
+  /// then stop (`18/82 00`) to close the file so the blinking LED stops, the
+  /// next start opens a new file, and `1A/10` can delete it. Requires an
+  /// explicit `18/82` reply (or `1A/0A` close notice) before marking the
+  /// recording stopped.
+  Future<void> stopRecord({
+    Duration pauseAckTimeout = const Duration(milliseconds: 500),
+    Duration stopAckTimeout = const Duration(seconds: 3),
+    Duration fileDoneTimeout = const Duration(seconds: 3),
+  }) async {
+    if (!_ble.isConnected) {
+      errorMessage = '未连接';
+      notifyListeners();
+      return;
+    }
+    _stoppingRecording = true;
+    final pauseAck = _pauseAckCompleter = Completer<void>();
+    var pauseAcked = false;
+    try {
+      final pausedSent = await _sendChecked(
+        DeviceCommands.pauseRecord(),
+        label: '正在停止录音…',
+      );
+      if (!pausedSent) return;
+      try {
+        await pauseAck.future.timeout(pauseAckTimeout);
+        pauseAcked = true;
+      } on TimeoutException {
+        pauseAcked = false;
+      }
+      if (!_ble.isConnected) return;
+
+      final stopAck = _stopAckCompleter = Completer<bool>();
+      final doneAck = _stopFileDoneCompleter = Completer<int?>();
+      final stoppedSent = await _sendChecked(
+        DeviceCommands.stopRecord(),
+        label: '正在结束录音…',
+      );
+      if (!stoppedSent) {
+        _stoppingRecording = false;
+        if (pauseAcked) {
+          _applyRecordStatus(2, source: 'app_pause');
+        }
+        return;
+      }
+
+      var stopConfirmed = false;
+      try {
+        stopConfirmed = await stopAck.future.timeout(stopAckTimeout);
+      } on TimeoutException {
+        stopConfirmed = doneAck.isCompleted;
+      }
+
+      if (!stopConfirmed && !doneAck.isCompleted) {
+        _stoppingRecording = false;
+        if (pauseAcked) {
+          _applyRecordStatus(2, source: 'app_pause');
+          errorMessage = '未收到设备结束录音确认，文件可能处于暂停状态，请重试';
+        } else {
+          statusMessage = '停止录音未确认';
+          errorMessage = '设备未响应停止录音指令，请检查蓝牙连接后重试';
+        }
+        notifyListeners();
+        return;
+      }
+
+      int? closedFileId;
+      try {
+        closedFileId = await doneAck.future.timeout(fileDoneTimeout);
+      } on TimeoutException {
+        closedFileId = null;
+      }
+      _stoppingRecording = false;
+      _applyRecordStatus(0, fileId: closedFileId, source: 'app_stop');
+    } finally {
+      _stoppingRecording = false;
+      if (identical(_pauseAckCompleter, pauseAck)) {
+        _pauseAckCompleter = null;
+      }
+      _stopAckCompleter = null;
+      _stopFileDoneCompleter = null;
+    }
   }
 
   /// Feishu `onAudioStatusChanged` / device-info recording bit:
@@ -3243,9 +3744,10 @@ class RecorderController extends ChangeNotifier {
       await establishEncryptSession();
     }
 
-    // Prefer list-with-end-time: includes currentTransportTimestamp.
+    // Prefer list-with-end-time unless this connection fell back to 1A/0E
+    // (firmware 03.68 returns empty 1B/0E after 0B/8B authentication).
     try {
-      await _ble.writeCommand(DeviceCommands.listFilesWithEndTime());
+      await _ble.writeCommand(_listFilesCommand());
     } catch (_) {
       try {
         await _ble.writeCommand(DeviceCommands.listFiles());
@@ -3326,10 +3828,15 @@ class RecorderController extends ChangeNotifier {
 
   var _fileListPage = 0;
   var _loadingFileListPages = false;
+  var _useLegacyFileList = false;
   final List<OfflineFileEntry> _fileListPages = [];
   Timer? _fileListPageTimeout;
   Completer<void>? _fileRefreshDone;
   Timer? _fileRefreshTimeout;
+
+  Uint8List _listFilesCommand({int page = 0}) => _useLegacyFileList
+      ? DeviceCommands.listFiles(page: page)
+      : DeviceCommands.listFilesWithEndTime(page: page);
 
   Future<void> refreshLocalFiles() async {
     if (_liveProcessing ||
@@ -3395,10 +3902,22 @@ class RecorderController extends ChangeNotifier {
     _loadingFileListPages = true;
     // The D3200 SDK's public getAllAudioRecordFiles() uses 1B/0E and fetches
     // subsequent pages whenever a response contains the full 10 entries.
-    return _send(
-      DeviceCommands.listFilesWithEndTime(page: _fileListPage),
-      label: '正在获取录音列表…',
-    );
+    // Firmware 03.68 answers 1B/0E with an empty payload after 0B/8B auth, so
+    // once detected we switch to 1A/0E for the rest of the connection.
+    return _send(_listFilesCommand(page: _fileListPage), label: '正在获取录音列表…');
+  }
+
+  void _armFileListPageTimeout(int requestedPage) {
+    _fileListPageTimeout?.cancel();
+    _fileListPageTimeout = Timer(const Duration(seconds: 8), () {
+      if (!_loadingFileListPages || _fileListPage != requestedPage) {
+        return;
+      }
+      _loadingFileListPages = false;
+      statusMessage = '${files.length} 条录音（第 ${requestedPage + 1} 页无响应）';
+      _completeFileRefresh();
+      notifyListeners();
+    });
   }
 
   void _handleFileListPage(OfflineFileList list) {
@@ -3429,22 +3948,11 @@ class RecorderController extends ChangeNotifier {
         Future<void>.delayed(const Duration(milliseconds: 50), () async {
           if (!connected || !_loadingFileListPages) return;
           try {
-            await _ble.writeCommand(
-              DeviceCommands.listFilesWithEndTime(page: _fileListPage),
-            );
+            await _ble.writeCommand(_listFilesCommand(page: _fileListPage));
             // The device may silently never answer this page (BLE hiccup,
             // busy firmware) — without a timeout _loadingFileListPages would
             // stay stuck true and this partial list would never finalize.
-            _fileListPageTimeout = Timer(const Duration(seconds: 8), () {
-              if (!_loadingFileListPages || _fileListPage != requestedPage) {
-                return;
-              }
-              _loadingFileListPages = false;
-              statusMessage =
-                  '${files.length} 条录音（第 ${requestedPage + 1} 页无响应）';
-              _completeFileRefresh();
-              notifyListeners();
-            });
+            _armFileListPageTimeout(requestedPage);
           } catch (error) {
             _loadingFileListPages = false;
             errorMessage = '无法获取全部录音，请刷新重试';
@@ -3457,6 +3965,14 @@ class RecorderController extends ChangeNotifier {
     }
 
     _loadingFileListPages = false;
+    if (_pendingDeleteVerifyIds.isNotEmpty) {
+      final remainingIds = files.map((f) => f.fileId).toSet();
+      final stillThere = _pendingDeleteVerifyIds.intersection(remainingIds);
+      _pendingDeleteVerifyIds.clear();
+      if (stillThere.isNotEmpty) {
+        errorMessage = '部分录音未能从设备删除（可能尚未结束录音），请停止录音后重试';
+      }
+    }
     statusMessage = '${files.length} 条录音';
     _completeFileRefresh();
     _kickRealtimeFromFileList(list);
@@ -3517,10 +4033,19 @@ class RecorderController extends ChangeNotifier {
 
       if (!encryptReady) await establishEncryptSession();
       if (_shouldYieldAutoTransfer) return;
+      if (!await waitForStreamQuiet(allowRelink: true)) {
+        statusMessage = '设备仍在传输上一条录音，稍后重试';
+        return;
+      }
+      if (_shouldYieldAutoTransfer) return;
       phase = AppPhase.busy;
 
       for (final file in missing) {
         if (_shouldYieldAutoTransfer) break;
+        if (_blePull.lastAttemptMayStillBeStreaming) {
+          if (!await waitForStreamQuiet(allowRelink: true)) break;
+          if (_shouldYieldAutoTransfer) break;
+        }
         _autoDownloadingFileId = file.fileId;
         String progressMessage([String progress = '']) {
           final eligibleIds = files
@@ -3637,6 +4162,13 @@ class RecorderController extends ChangeNotifier {
     try {
       await _yieldAutoTransfer();
       if (_wifiExportStarting || isWifiExportSession) return;
+      final quiet = await waitForStreamQuiet(allowRelink: true);
+      if (_wifiExportStarting || isWifiExportSession) return;
+      if (!quiet) {
+        errorMessage = '设备仍在传输上一条录音，请稍后再试';
+        statusMessage = '设备忙，请稍后再试';
+        return;
+      }
       // The auto transfer may have finished this file while yielding.
       if ((await _completeLocalExportIds([file])).contains(file.fileId)) {
         statusMessage = '已下载 ${file.title}';
@@ -4090,13 +4622,23 @@ class RecorderController extends ChangeNotifier {
     }
   }
 
-  /// Deletes one recording on the device. Yields any running auto-transfer
-  /// first so the delete command never races a pull, refuses while a manual
-  /// download owns the puller, and removes the row immediately (the delete
-  /// ack handler then refreshes the authoritative device list).
-  Future<void> deleteFile(int fileId) async {
+  @visibleForTesting
+  Duration deleteAckTimeout = const Duration(seconds: 10);
+
+  /// Delete a single recording on the recorder (`1A/10`).
+  ///
+  /// Serializes overlapping delete requests, yields any running auto-transfer,
+  /// refuses while recording or manually downloading, waits for the device's
+  /// `1A/10` success ACK before removing the row, and refreshes the device list
+  /// to verify the file actually disappeared.
+  Future<void> deleteFile(int fileId) => _runSerializedDelete(() async {
     if (!connected || !_ble.isConnected) {
       errorMessage = '请先通过 BLE 连接';
+      notifyListeners();
+      return;
+    }
+    if (recording || info?.recording == true) {
+      errorMessage = '录音豆正在录音，录完再删除';
       notifyListeners();
       return;
     }
@@ -4118,17 +4660,38 @@ class RecorderController extends ChangeNotifier {
         !_ble.isConnected) {
       return;
     }
+    if (recording || info?.recording == true) {
+      errorMessage = '录音豆正在录音，录完再删除';
+      notifyListeners();
+      return;
+    }
     if (downloadingFileId != null) {
       errorMessage = '正在下载录音，下载完成后再删除';
       notifyListeners();
       return;
     }
+    final ack = _deleteAckCompleter = Completer<bool>();
     final sent = await _sendChecked(
       DeviceCommands.deleteFile(fileId),
       label: '正在删除文件…',
     );
     if (!sent) {
+      if (identical(_deleteAckCompleter, ack)) _deleteAckCompleter = null;
       errorMessage = '删除失败，请检查连接后重试';
+      notifyListeners();
+      return;
+    }
+    bool confirmed;
+    try {
+      confirmed = await ack.future.timeout(deleteAckTimeout);
+    } on TimeoutException {
+      confirmed = false;
+    } finally {
+      if (identical(_deleteAckCompleter, ack)) _deleteAckCompleter = null;
+    }
+    if (!confirmed) {
+      statusMessage = '删除失败';
+      errorMessage = '设备未确认删除该录音，请稍后重试';
       notifyListeners();
       return;
     }
@@ -4137,13 +4700,20 @@ class RecorderController extends ChangeNotifier {
     if (locallyDeletedFileIds.remove(fileId)) {
       unawaited(_persistLocalDeletions());
     }
+    _pendingDeleteVerifyIds.add(fileId);
     statusMessage = '文件已删除';
     errorMessage = null;
     notifyListeners();
-  }
+    unawaited(listFiles());
+  });
 
-  Future<int> deleteSelectedDeviceFiles() async {
+  Future<int> deleteSelectedDeviceFiles() => _runSerializedDelete(() async {
     if (!_ble.isConnected || selectedFileIds.isEmpty) return 0;
+    if (recording || info?.recording == true) {
+      errorMessage = '录音豆正在录音，录完再删除';
+      notifyListeners();
+      return 0;
+    }
     if (downloadingFileId != null) {
       errorMessage = '正在下载录音，下载完成后再删除';
       notifyListeners();
@@ -4154,39 +4724,59 @@ class RecorderController extends ChangeNotifier {
         .toList();
     if (ids.isEmpty) return 0;
     await _yieldAutoTransfer();
-    if (_disposed || !_ble.isConnected || downloadingFileId != null) {
+    if (_disposed ||
+        !_ble.isConnected ||
+        recording ||
+        info?.recording == true ||
+        downloadingFileId != null) {
       return 0;
     }
     phase = AppPhase.busy;
     errorMessage = null;
-    var deleted = 0;
+    final deletedIds = <int>[];
     notifyListeners();
     try {
       for (var i = 0; i < ids.length; i++) {
         statusMessage = '正在删除 ${i + 1}/${ids.length}…';
         notifyListeners();
-        await _ble.writeCommand(DeviceCommands.deleteFile(ids[i]));
-        deleted++;
+        final ack = _deleteAckCompleter = Completer<bool>();
+        try {
+          await _ble.writeCommand(DeviceCommands.deleteFile(ids[i]));
+          final ok = await ack.future.timeout(deleteAckTimeout);
+          if (ok) {
+            deletedIds.add(ids[i]);
+          }
+        } on TimeoutException {
+          // Leave unconfirmed item in list.
+        } finally {
+          if (identical(_deleteAckCompleter, ack)) _deleteAckCompleter = null;
+        }
         await Future<void>.delayed(const Duration(milliseconds: 150));
       }
-      files.removeWhere((file) => ids.contains(file.fileId));
-      if (locallyDeletedFileIds.intersection(ids.toSet()).isNotEmpty) {
-        locallyDeletedFileIds.removeAll(ids.toSet());
+      final deletedSet = deletedIds.toSet();
+      files.removeWhere((file) => deletedSet.contains(file.fileId));
+      if (locallyDeletedFileIds.intersection(deletedSet).isNotEmpty) {
+        locallyDeletedFileIds.removeAll(deletedSet);
         unawaited(_persistLocalDeletions());
       }
-      selectedFileIds.clear();
-      selecting = false;
-      statusMessage = '已删除 $deleted 个设备端录音';
+      _pendingDeleteVerifyIds.addAll(deletedSet);
+      selectedFileIds.removeAll(deletedSet);
+      if (deletedIds.length == ids.length) {
+        selecting = false;
+        statusMessage = '已删除 ${deletedIds.length} 个设备端录音';
+      } else {
+        errorMessage = '部分录音未删除（${deletedIds.length}/${ids.length}），请刷新后重试';
+      }
       await Future<void>.delayed(const Duration(milliseconds: 250));
-      await _ble.writeCommand(DeviceCommands.listFiles());
+      await listFiles();
     } catch (error) {
       errorMessage = '部分录音未删除，请刷新后重试';
     } finally {
       phase = connected ? AppPhase.ready : AppPhase.idle;
       notifyListeners();
     }
-    return deleted;
-  }
+    return deletedIds.length;
+  });
 
   /// Last bind/unbind we sent: true=bind, false=unbind, null=unknown.
   /// Feishu uses the same RX id (0x87) for both; we need this to interpret ACKs.
@@ -4209,10 +4799,13 @@ class RecorderController extends ChangeNotifier {
   /// Firmware 03.56 / 03.66+ extended binding (`0B/87` with accountId +
   /// timestamp + P-256 public key → `0B/88` with device pubkey + ECDH shared
   /// secret). Persists the derived `binding_key` and immediately authenticates.
+  ///
+  /// After ACKing `0B/87`, firmware 03.68 waits for the user to press the
+  /// charging-case button before emitting `0B/88`, so default timeout is 60s.
   Future<bool> bindDeviceWithKey({
     String? accountId,
     String? email,
-    Duration timeout = const Duration(seconds: 15),
+    Duration timeout = const Duration(seconds: 60),
   }) async {
     if (!_ble.isConnected) {
       errorMessage = '未连接';
@@ -4228,7 +4821,7 @@ class RecorderController extends ChangeNotifier {
         : email?.trim();
     _bindKeyCompleter = Completer<bool>();
 
-    statusMessage = '正在执行密钥绑定…';
+    statusMessage = '请按一下充电盒按键确认密钥绑定…';
     errorMessage = null;
     phase = AppPhase.busy;
     notifyListeners();
@@ -4353,6 +4946,19 @@ class RecorderController extends ChangeNotifier {
     try {
       await _yieldBleDownloads();
       if (_disposed || run != _wifiExportRun) return null;
+      // On real hardware, asking for SoftAP while the recorder is still
+      // draining slices from a cancelled BLE pull produces a bare ACK and the
+      // hotspot never starts. Wait for silence (or relink once) first.
+      final quiet = await waitForStreamQuiet(allowRelink: true);
+      if (_disposed || run != _wifiExportRun) return null;
+      if (!quiet) {
+        _pendingExportTargets = [];
+        phase = connected ? AppPhase.ready : AppPhase.idle;
+        errorMessage = '设备仍在传输上一条录音，请稍后再试 Wi‑Fi 导出';
+        statusMessage = null;
+        notifyListeners();
+        return null;
+      }
       if (!connected || !_ble.isConnected || _liveProcessing) {
         _pendingExportTargets = [];
         phase = connected ? AppPhase.ready : AppPhase.idle;
@@ -4790,7 +5396,11 @@ class RecorderController extends ChangeNotifier {
   }
 
   void _reconnectBleAfterWifiExport() {
-    if (!connected && bound && !_explicitDisconnect && !_ble.isConnecting) {
+    if (!connected &&
+        bound &&
+        !_explicitDisconnect &&
+        !_userDisconnected &&
+        !_ble.isConnecting) {
       unawaited(startScan());
     }
   }
@@ -4817,6 +5427,10 @@ class RecorderController extends ChangeNotifier {
       if (p.cmdId == RxCmd.deviceInfoId) {
         info = DeviceInfoModel.parsePacket(p.raw);
         lastKnownInfo = info;
+        _consecutiveInfoFailures = 0;
+        if (_infoCompleter != null && !_infoCompleter!.isCompleted) {
+          _infoCompleter!.complete(info);
+        }
         if (activeDevice != null) lastKnownDevice = activeDevice;
         unawaited(_persistDevice());
         statusMessage =
@@ -4853,7 +5467,7 @@ class RecorderController extends ChangeNotifier {
           boxCharging: boxChg,
         );
         lastKnownInfo = info;
-        statusMessage = micChg || boxChg ? '充电中…' : '未充电';
+        statusMessage = micChg ? '充电中…' : '未充电';
         // Charging transitions often don't include % — refresh full device info.
         unawaited(
           Future<void>.delayed(
@@ -4874,26 +5488,55 @@ class RecorderController extends ChangeNotifier {
             p.cmdType == RxCmd.transportTypeAlt) &&
         p.cmdId == RxCmd.fileListId;
     if (isFileList && p.isRejected) {
-      // Keep the previous list: a refusal says nothing about what is stored.
+      // Keep the previous list: a refusal (0xFF unauthorized or 0xFE unbound)
+      // says nothing about what is stored on the recorder.
       _fileListPageTimeout?.cancel();
       _loadingFileListPages = false;
-      statusMessage = '设备拒绝了录音列表请求';
-      errorMessage = authReady
-          ? '设备拒绝了录音列表请求，请重新认证或重新连接'
-          : '设备拒绝了录音列表请求，当前固件需要绑定密钥认证（请在「设备」页绑定或导入密钥）';
+      if (p.isUnbound) {
+        authState = DeviceAuthState.noBindingKey;
+        statusMessage = '设备未绑定密钥';
+        errorMessage = '设备未保存绑定密钥（0xFE），请在「设备」页执行密钥绑定';
+      } else {
+        statusMessage = '设备拒绝了录音列表请求';
+        errorMessage = authReady
+            ? '设备拒绝了录音列表请求，请重新认证或重新连接'
+            : '设备拒绝了录音列表请求，当前固件需要绑定密钥认证（请在「设备」页绑定或导入密钥）';
+      }
       _completeFileRefresh();
-    } else if (p.cmdType == RxCmd.transportType &&
-        p.cmdId == RxCmd.fileListId) {
-      final list = OfflineFileList.parse(p.payload);
-      files = _sortFilesNewestFirst(list.files);
-      statusMessage = '${files.length} 条录音';
-      _kickRealtimeFromFileList(list);
-      _scheduleAutoTransferMissing();
-    }
-    if (!p.isRejected &&
+    } else if (isFileList &&
         p.cmdType == RxCmd.transportTypeAlt &&
-        p.cmdId == RxCmd.fileListId) {
-      final list = OfflineFileList.parse(p.payload, withEndTime: true);
+        p.payload.isEmpty) {
+      if (_useLegacyFileList) {
+        // Ignore duplicate/late empty 1B/0E responses once we have switched to
+        // 1A/0E so they cannot prematurely terminate multi-page 1A/0E loading.
+        return;
+      }
+      // Firmware 03.68 returns an empty payload for 1B/0E after 0B/8B auth.
+      // Fall back to 1A/0E (8-byte entries) for the rest of this connection.
+      _useLegacyFileList = true;
+      final requestedPage = _fileListPage;
+      _armFileListPageTimeout(requestedPage);
+      unawaited(() async {
+        try {
+          await _ble.writeCommand(
+            DeviceCommands.listFiles(page: requestedPage),
+          );
+        } catch (_) {
+          _fileListPageTimeout?.cancel();
+          _loadingFileListPages = false;
+          errorMessage = '无法获取录音列表，请刷新重试';
+          _completeFileRefresh();
+          notifyListeners();
+        }
+      }());
+    } else if (isFileList) {
+      if (_useLegacyFileList && p.cmdType == RxCmd.transportTypeAlt) {
+        return;
+      }
+      final list = OfflineFileList.parse(
+        p.payload,
+        withEndTime: p.cmdType == RxCmd.transportTypeAlt,
+      );
       _handleFileListPage(list);
     }
 
@@ -4907,19 +5550,48 @@ class RecorderController extends ChangeNotifier {
       }
     }
 
-    // Delete
-    if (p.cmdType == RxCmd.transportType && p.cmdId == RxCmd.deleteId) {
-      statusMessage = p.isSuccess ? '文件已删除' : '删除失败';
-      if (p.isSuccess) {
-        listFiles();
+    // 1A/0A — file transfer/recording closed notification (file id @payload[5..8]).
+    if ((p.cmdType == RxCmd.transportType ||
+            p.cmdType == RxCmd.transportTypeAlt) &&
+        p.cmdId == RxCmd.fileDoneId) {
+      if (_stopFileDoneCompleter != null &&
+          !_stopFileDoneCompleter!.isCompleted) {
+        final closedId = p.payload.length >= 9 ? readU32Le(p.payload, 5) : null;
+        _stopFileDoneCompleter!.complete(closedId);
+      }
+    }
+
+    // Delete ACK (1A/10)
+    if ((p.cmdType == RxCmd.transportType ||
+            p.cmdType == RxCmd.transportTypeAlt) &&
+        p.cmdId == RxCmd.deleteId) {
+      if (_deleteAckCompleter != null && !_deleteAckCompleter!.isCompleted) {
+        _deleteAckCompleter!.complete(p.isSuccess);
+      } else {
+        statusMessage = p.isSuccess ? '文件已删除' : '删除失败';
+        if (p.isSuccess) {
+          unawaited(listFiles());
+        }
       }
     }
 
     // 0x18/0x82 — Feishu onReceiveAudioStatusChanged (not cmdId 6 path):
     // payload[0]: 0=stop, 1=resume/record, 2=pause; stop may include duration u32 @1.
     if (p.cmdType == RxCmd.audioType && p.cmdId == RxCmd.audioControlId) {
+      if (_stopAckCompleter != null && !_stopAckCompleter!.isCompleted) {
+        _stopAckCompleter!.complete(p.isSuccess);
+      } else if (_pauseAckCompleter != null &&
+          !_pauseAckCompleter!.isCompleted) {
+        _pauseAckCompleter!.complete();
+      }
       if (p.payload.isNotEmpty) {
         final status = p.payload[0] & 0xFF;
+        // Ignore the intermediate pause ACK while stopRecord() is sending
+        // pause (02) immediately followed by stop (00).
+        if (_stoppingRecording && status == 2) {
+          notifyListeners();
+          return;
+        }
         int? durationSec;
         if (status == 0 && p.payload.length >= 5) {
           durationSec = readU32Le(p.payload, 1);
@@ -4988,7 +5660,9 @@ class RecorderController extends ChangeNotifier {
             bound = true;
             if (activeDevice != null) lastKnownDevice = activeDevice;
             unawaited(_persistDevice());
-            statusMessage = '正在绑定…';
+            statusMessage = _bindKeyCompleter != null
+                ? '请按一下充电盒按键确认密钥绑定…'
+                : '正在绑定…';
             if (_bindKeyCompleter == null) {
               _schedulePostBindFileRefresh();
             }
@@ -5007,7 +5681,7 @@ class RecorderController extends ChangeNotifier {
         final confirm = BindConfirmPayload.parse(p.payload);
         if (confirm != null) {
           final result = _crypto.completeBindSession(confirm);
-          if (result != null) {
+          if (result != null && result.verified) {
             logs = [
               'BIND RX 0B/88 key derived verified=${result.verified}',
               ...logs,
@@ -5027,8 +5701,18 @@ class RecorderController extends ChangeNotifier {
             if (!(_bindKeyCompleter?.isCompleted ?? true)) {
               _bindKeyCompleter!.complete(true);
             }
-          } else if (!(_bindKeyCompleter?.isCompleted ?? true)) {
-            _bindKeyCompleter!.complete(false);
+          } else {
+            if (result != null && !result.verified) {
+              logs = [
+                'BIND RX 0B/88 ECDH shared secret mismatch — rejected',
+                ...logs,
+              ].take(80).toList();
+              statusMessage = '密钥绑定校验失败';
+              errorMessage = '密钥绑定校验失败（ECDH 共享密钥不匹配），请重试';
+            }
+            if (!(_bindKeyCompleter?.isCompleted ?? true)) {
+              _bindKeyCompleter!.complete(false);
+            }
           }
         } else if (p.isSuccess) {
           bound = true;
@@ -5091,6 +5775,7 @@ class RecorderController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _cancelPendingControlWaiters();
     _completeFileRefresh();
     _fileJobRevision++;
     _capabilityRevision++;

@@ -55,7 +55,12 @@ class DeviceScreen extends StatelessWidget {
         actions: [
           IconButton(
             tooltip: '刷新',
-            onPressed: c.phase == AppPhase.busy ? null : c.refreshInfo,
+            onPressed: c.phase == AppPhase.busy
+                ? null
+                : () => c.probeDeviceHealth(
+                    reconnectAfterFailures: 1,
+                    silent: false,
+                  ),
             icon: const Icon(Icons.refresh_rounded),
           ),
           IconButton(
@@ -111,7 +116,7 @@ class DeviceScreen extends StatelessWidget {
                       const SizedBox(height: 4),
                       BatteryRing(
                         percent: caseBat ?? 0,
-                        charging: info?.boxCharging ?? false,
+                        charging: info?.isCaseActivelyCharging ?? false,
                         size: 72,
                       ),
                       const SizedBox(height: 5),
@@ -155,7 +160,7 @@ class DeviceScreen extends StatelessWidget {
                           color: AppColors.coral,
                           onPressed: !c.recording || c.phase == AppPhase.busy
                               ? null
-                              : c.pauseRecord,
+                              : c.stopRecord,
                         ),
                       ),
                     ],
@@ -333,7 +338,9 @@ class _FirmwareAuthPanel extends StatelessWidget {
       case DeviceAuthState.unknown:
         return (
           controller.hasAuthCredentials ? '已保存密钥' : '未配置密钥',
-          controller.hasAuthCredentials ? AppColors.accent : AppColors.textMuted,
+          controller.hasAuthCredentials
+              ? AppColors.accent
+              : AppColors.textMuted,
         );
       case DeviceAuthState.unconfigured:
         return ('未配置密钥', AppColors.textMuted);
@@ -393,7 +400,9 @@ class _FirmwareAuthPanel extends StatelessWidget {
                 label: '导入密钥',
                 icon: Icons.upload_file_rounded,
                 filled: false,
-                onPressed: busy ? null : () => _showAuthImportDialog(context, c),
+                onPressed: busy
+                    ? null
+                    : () => _showAuthImportDialog(context, c),
               ),
             ),
           ],

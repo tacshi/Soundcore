@@ -139,7 +139,7 @@ class OggOpus {
     b.add(ascii('OpusHead'));
     b.addByte(1); // version
     b.addByte(channels);
-    b.add(_u16le(3840)); // pre-skip
+    b.add(_u16le(312)); // standard Opus pre-skip (6.5 ms @ 48 kHz)
     b.add(_u32le(sampleRate));
     b.add(_u16le(0)); // output gain
     b.addByte(0); // channel mapping family

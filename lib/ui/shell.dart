@@ -263,7 +263,7 @@ class _ActiveRecordingBar extends StatelessWidget {
             if (c.recording)
               IconButton(
                 tooltip: '停止录音',
-                onPressed: c.phase == AppPhase.busy ? null : c.pauseRecord,
+                onPressed: c.phase == AppPhase.busy ? null : c.stopRecord,
                 icon: const Icon(Icons.stop_rounded),
               ),
           ],

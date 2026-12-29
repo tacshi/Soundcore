@@ -1219,4 +1219,11 @@ class _RecordingController extends RecorderController {
     final text = views[_current!.key]!.text;
     updateText(text);
   }
+
+  @override
+  Future<void> stopRecord({
+    Duration pauseAckTimeout = const Duration(milliseconds: 500),
+    Duration stopAckTimeout = const Duration(seconds: 3),
+    Duration fileDoneTimeout = const Duration(seconds: 3),
+  }) => pauseRecord();
 }
