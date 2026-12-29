@@ -35,6 +35,14 @@ class DeviceCommands {
   static Uint8List pauseRecord() =>
       ProtocolFrame.encode(cmdType: 0x18, cmdId: 0x82, payload: const [0x02]);
 
+  /// Finalize and close the active recording file on the D3200.
+  ///
+  /// Pause (`0x02`) leaves the file open (blinking yellow LED, next start
+  /// appends to the same file, and `1A/10` delete does not remove it). Sending
+  /// `0x00` after pause closes the file and emits `1A/0A` with the file id.
+  static Uint8List stopRecord() =>
+      ProtocolFrame.encode(cmdType: 0x18, cmdId: 0x82, payload: const [0x00]);
+
   // ── File transport (type 0x1A) ───────────────────────────────────────
   static Uint8List listFiles({int page = 0}) =>
       ProtocolFrame.encode(cmdType: 0x1A, cmdId: 0x0E, payload: u16Le(page));

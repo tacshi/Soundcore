@@ -266,7 +266,7 @@ class _CenterControls extends StatelessWidget {
                   tooltip: '停止录音',
 
                   onPressed: current && c.recording && c.phase != AppPhase.busy
-                      ? c.pauseRecord
+                      ? c.stopRecord
                       : null,
                   icon: const Icon(Icons.stop_rounded, size: 20),
                 ),

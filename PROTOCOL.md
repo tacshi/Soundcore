@@ -215,7 +215,8 @@ Static header `AUDIO_CONTROL = {08 EE 00 00 00 18 82}`
 | cmdId | Name | Payload |
 |-------|------|---------|
 | `0x82` | startRecord | `01` |
-| `0x82` | pauseRecord | `02` |
+| `0x82` | pauseRecord | `02` (leaves file open; blinking yellow LED) |
+| `0x82` | stopRecord | `00` (closes file after pause; emits `1A/0A` with `fileId` at payload bytes 5–8) |
 
 ### 5.3 Audio / file transport — `cmdType = 0x1A` / `0x1B`
 
@@ -225,18 +226,23 @@ Static header `AUDIO_CONTROL = {08 EE 00 00 00 18 82}`
 | `1B 0E` | getAllAudioRecordFilesWithEndTime | page `uint16` LE |
 | `1A 07` | startTransportAudioFile | see below |
 | `1A 0F` | startBTTransport (SPP) | `00` Android / `01` iOS |
-| `1A 11` | stopBTTransport | platform flag |
+| `1A 11` | stopBTTransport | platform flag (SDK-defined; ACKed with `01` on fw `04.82` without stopping an active `1A/07` stream) |
 | `1A 10` | deleteFile | fileID `uint32` LE |
 
 **startTransportAudioFile payload (9 bytes):**
 
 ```
-0..3  already_transferred_size  uint32 LE
+0..3  already_transferred_size  uint32 LE  // wire bytes = contiguous_slices * 166 (multiples of 166)
 4..7  fileId / fileName         uint32 LE  (often timestamp-like id)
 8     realtimeFlag              0 = offline, 1 = realtime
 ```
 
 When `realtimeFlag == 1`, transfer prefers non-SPP path (`preferSpp=false`).
+For BLE resume, `already_transferred_size` is in 166-byte wire units (`slices * 166`);
+non-multiples of 166 return out-of-order garbage. There is no working "stop
+transfer" command for BLE `1A/07` pulls (`1A/11` `stopBTTransport` is ACKed with
+status `01` on firmware `04.82` without halting an active stream) — after
+`1A/07`, the recorder streams until EOF unless BLE disconnects.
 
 **RX (type 0x1A) — `FileTransportDispatch` / `AudioMessageDispatch`:**
 
@@ -262,9 +268,10 @@ On a Feishu-edition D3200 with firmware `04.92`, a single double tap with
 haptic confirmation produced one slice with flag `0x01` at byte offset 13
 of its `1A/08` frame. It was the 460th slice (zero-based) in a 732-slice,
 14.64-second recording, yielding a highlight at 9.20 seconds. At 20 ms per
-slice, the highlight offset is the zero-based slice index multiplied by
-20 ms. The start flag `0x02` is distinct. A separate notification during
-the gesture was not observed.
+slice, the highlight offset is `(seq - firstSeq) * 20 ms`. The flags byte is
+a bitmask (`0x01` = highlight mark, `0x02` = first slice, `0x04` = last slice)
+whose bits can combine (`0x03`, `0x05`). A separate notification during the
+gesture was not observed.
 
 #### Windows BLE observations (2026-11-12)
 
@@ -366,9 +373,17 @@ per-file delete is `0x1A/0x10`. DeviceInfo also exposes read-only
 
 #### Firmware 03.56 / 03.66+ BLE Authentication (`0B/03`, `0B/87 → 0B/88`, `0B/8B`)
 
-On newer soundcore Work (D3200) firmware (`03.56`, `03.66`+), commands such as
-`01/A6`, `1A/0E`, `1B/0E`, and `1A/07` return a single `0xFF` payload byte until
-the client authenticates with `0B/8B` using a persistent 32-byte `binding_key`.
+On newer soundcore Work (D3200) firmware (`03.56`, `03.66`, `03.68`+), protected
+commands such as `01/A6`, `1A/0E`, `1B/0E`, and `1A/07` return a lone `0xFF`
+payload byte (unauthorized — session not yet authenticated) or a lone `0xFE`
+payload byte (unbound — no binding key stored on the recorder) until the client
+authenticates with `0B/8B` using a persistent 32-byte `binding_key`. The meaning
+of `0xFE` is command-dependent: on protected commands it indicates an unbound
+device, whereas on `0B/8B` itself `0xFE` is a generic auth error and `0xFD`
+means no binding key. After `0B/87` is ACKed, the recorder waits for a physical
+press of the charging case button before sending `0B/88`. After `0B/8B` succeeds
+on `03.68`, `1B/0E` answers with an empty payload and `1A/0E` (8-byte entries)
+returns the list.
 
 | cmdId | Direction | Payload |
 |-------|-----------|---------|
@@ -376,7 +391,7 @@ the client authenticates with `0B/8B` using a persistent 32-byte `binding_key`.
 | `0x87` | TX | `[0x01] [len_accountId_1B] [accountId_ASCII_40B] [timestamp_u32_LE] [0x41] [binding_pubkey_65B]` |
 | `0x88` | RX | `[0x01=flag] [0x41] [device_binding_pubkey_65B] [0x20] [shared_secret_32B]` |
 | `0x8B` | TX | `[0x2C] [AES-256-CTR(binding_key, nonce, accountId_40B \|\| ts_u32_LE)] [0x10] [nonce_16B]` (62 B) |
-| `0x8B` | RX | 1-byte result: `0x00` OK, `0xFF` bad key / clock skew, `0xFE` error, `0xFD` no binding key |
+| `0x8B` | RX | 1-byte auth result (command-specific): `0x00` OK, `0xFF` bad key / clock skew, `0xFE` generic auth error, `0xFD` no binding key |
 
 Key derivation (identical HKDF parameters to `2E/01`):
 

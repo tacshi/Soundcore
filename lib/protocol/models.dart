@@ -3,6 +3,76 @@ import 'dart:typed_data';
 
 import 'frame.dart';
 
+/// Hardware finish reported in `01/01` device info or BLE advertisements.
+enum DeviceColor {
+  black,
+  white,
+  other;
+
+  /// Parses the `01/01` color byte, handling both binary (`0`/`1`/`2`) and
+  /// ASCII (`'0'`/`'1'` = Obsidian Black, `'2'` = Pearl White) encodings.
+  static DeviceColor fromRaw(int raw) => switch (raw & 0xFF) {
+    0 || 0x30 || 0x31 => DeviceColor.black,
+    1 || 2 || 0x32 => DeviceColor.white,
+    _ => DeviceColor.other,
+  };
+}
+
+/// Bit flags carried in byte 4 of each 166-byte `1A/08` audio slice unit.
+class SliceFlags {
+  SliceFlags._();
+
+  /// Double-tap highlight mark (`(seq - firstSeq) * 20 ms`).
+  static const int mark = 0x01;
+
+  /// First slice of the recording.
+  static const int first = 0x02;
+
+  /// Last slice of the recording.
+  static const int last = 0x04;
+
+  static bool isMark(int flags) => (flags & mark) != 0;
+}
+
+/// One 166-byte slice unit parsed from a `1A/08` or `1A/12` transport frame.
+class AudioSlice {
+  const AudioSlice({
+    required this.seq,
+    required this.flags,
+    required this.data,
+  });
+
+  final int seq;
+  final int flags;
+  final Uint8List data;
+
+  bool get isMark => SliceFlags.isMark(flags);
+}
+
+/// Parses repeated `[seq u32 LE][flags u8][160 B payload][pad u8?]` slice units
+/// starting at offset 9 of a `1A/08` or `1A/12` frame.
+List<AudioSlice> parseAudioSlices(Uint8List frame) {
+  final slices = <AudioSlice>[];
+  var i = 9;
+  while (frame.length - i >= 165) {
+    final seq = readU32Le(frame, i);
+    final flags = frame[i + 4] & 0xFF;
+    i += 5;
+    final dataEnd = i + 160;
+    if (dataEnd > frame.length) break;
+    slices.add(
+      AudioSlice(
+        seq: seq,
+        flags: flags,
+        data: Uint8List.fromList(frame.sublist(i, dataEnd)),
+      ),
+    );
+    i = dataEnd;
+    if (i < frame.length) i += 1;
+  }
+  return slices;
+}
+
 class DeviceInfoModel {
   DeviceInfoModel({
     this.connectStatus,
@@ -17,6 +87,7 @@ class DeviceInfoModel {
     this.boxMac = '',
     this.boxFirmware = '',
     this.wifiFirmware = '',
+    this.deviceColor,
     this.recording = false,
     this.rawHex = '',
   });
@@ -37,10 +108,16 @@ class DeviceInfoModel {
   final String boxMac;
   final String boxFirmware;
   final String wifiFirmware;
+  final DeviceColor? deviceColor;
   final bool recording;
   final String rawHex;
 
   bool get hasIdentity => serialNumber.isNotEmpty || firmwareVersion.isNotEmpty;
+
+  /// The charging case has no BLE radio and only reports live charging state
+  /// over pogo pins while the bean is seated in the case (`charging == true`).
+  /// When the bean is out of the case, `boxCharging` in `01/01` can stay stale.
+  bool get isCaseActivelyCharging => charging && boxCharging;
 
   /// Prefer mic battery; fall back to case if mic missing.
   int get displayBatteryPercent {
@@ -72,6 +149,7 @@ class DeviceInfoModel {
     String? boxMac,
     String? boxFirmware,
     String? wifiFirmware,
+    DeviceColor? deviceColor,
     bool? recording,
     String? rawHex,
   }) {
@@ -88,6 +166,7 @@ class DeviceInfoModel {
       boxMac: boxMac ?? this.boxMac,
       boxFirmware: boxFirmware ?? this.boxFirmware,
       wifiFirmware: wifiFirmware ?? this.wifiFirmware,
+      deviceColor: deviceColor ?? this.deviceColor,
       recording: recording ?? this.recording,
       rawHex: rawHex ?? this.rawHex,
     );
@@ -139,10 +218,11 @@ class DeviceInfoModel {
       final boxMac = _formatMac(macBytes);
 
       // Optional trailing fields (color, auto-off, lights, recording, wifi FW…)
+      DeviceColor? deviceColor;
       String wifiFw = '';
       var recording = false;
       if (o + 5 + 1 <= raw.length - 1) {
-        u8(); // deviceColor
+        deviceColor = DeviceColor.fromRaw(u8());
         u8(); // autoPowerOffSwitch
         u8(); // autoPowerOffIndex
         u8(); // pickupIndicatorLight
@@ -168,6 +248,7 @@ class DeviceInfoModel {
         boxMac: boxMac,
         boxFirmware: boxFw,
         wifiFirmware: wifiFw,
+        deviceColor: deviceColor,
         recording: recording,
         rawHex: hex,
       );

@@ -5,9 +5,11 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../audio/recording_highlights.dart';
 import '../crypto/device_crypto.dart';
 import '../protocol/commands.dart';
 import '../protocol/frame.dart';
+import '../protocol/models.dart';
 
 /// Live status of Feishu-style realtime BLE transfer (`1A07` realtimeFlag=1).
 class RealtimeStreamState {
@@ -53,6 +55,7 @@ class RealtimeBleStream {
     required this.write,
     required this.crypto,
     this.onDecryptedFrame,
+    this.onTransferActiveChanged,
   });
 
   final Stream<DecodedPacket> packets;
@@ -61,6 +64,9 @@ class RealtimeBleStream {
 
   /// Invoked for each decrypted 160-B Opus frame (realtime ASR hook).
   final void Function(Uint8List frame)? onDecryptedFrame;
+
+  /// Notifies the BLE layer whether realtime slices are being actively consumed.
+  final void Function(bool active)? onTransferActiveChanged;
 
   final _stateController = StreamController<RealtimeStreamState>.broadcast();
   Stream<RealtimeStreamState> get stateStream => _stateController.stream;
@@ -73,6 +79,8 @@ class RealtimeBleStream {
   String? _path;
   int? _fileId;
   int _received = 0;
+  int? _firstSeq;
+  final Set<int> _markSeqs = {};
   bool _decryptOn = false;
   bool _starting = false;
   bool _stopRequested = false;
@@ -99,14 +107,18 @@ class RealtimeBleStream {
     _starting = true;
     try {
       await _openSession(fileId);
+      onTransferActiveChanged?.call(true);
       await write(
         DeviceCommands.startTransportAudioFile(
           fileId: fileId,
-          alreadyTransferred: _received,
+          // `alreadyTransferred` is in 166-byte wire units (not 160-byte
+          // decrypted audio bytes), and realtime streaming always begins from
+          // the live cursor — always request offset 0.
+          alreadyTransferred: 0,
           realtimeFlag: 1,
         ),
       );
-      _log('requested realtime file=$fileId offset=$_received');
+      _log('requested realtime file=$fileId');
       _emit(
         _state.copyWith(
           active: true,
@@ -143,6 +155,8 @@ class RealtimeBleStream {
     _path = path;
     _fileId = fileId;
     _received = offset;
+    _firstSeq = null;
+    _markSeqs.clear();
     _decryptOn = false;
     _stopRequested = false;
     _idleFinalizeTimer?.cancel();
@@ -186,6 +200,20 @@ class RealtimeBleStream {
       }
       final secret = AudioFileSecretKey.parseFrame(pkt.raw);
       if (secret != null) {
+        if (secret.errorCode != 0) {
+          _log(
+            'device returned errorCode=${secret.errorCode} for realtime $_fileId',
+          );
+          unawaited(
+            _finalize(
+              keepActive: false,
+              reason: 'head_error_${secret.errorCode}',
+              emptyMessage: '设备拒绝了实时传输请求（err=${secret.errorCode}）',
+            ),
+          );
+          return;
+        }
+        crypto.clearFile('$_fileId');
         _decryptOn = crypto.initFileDecrypt(
           fileId: '$_fileId',
           encryptedFileKey: secret.encryptedFileKey,
@@ -230,24 +258,20 @@ class RealtimeBleStream {
     final fileId = _fileId;
     if (sink == null || fileId == null) return 0;
     var written = 0;
-    var i = 9;
-    while (frame.length - i >= 165) {
-      final seq = readU32Le(frame, i);
-      i += 4;
-      i += 1; // flags
-      final dataEnd = i + 160;
-      if (dataEnd > frame.length) break;
-      var chunk = Uint8List.fromList(frame.sublist(i, dataEnd));
-      i = dataEnd;
-      if (i < frame.length) i += 1;
-
+    for (final slice in parseAudioSlices(frame)) {
+      _firstSeq ??= slice.seq;
+      if (slice.isMark) {
+        _markSeqs.add(slice.seq);
+      }
+      var chunk = slice.data;
       if (_decryptOn) {
         final plain = crypto.decryptChunk(
           fileId: '$fileId',
-          sequence: seq,
+          sequence: slice.seq,
           data: chunk,
         );
-        if (plain != null) chunk = plain;
+        if (plain == null) continue;
+        chunk = plain;
       }
       sink.add(chunk);
       written += chunk.length;
@@ -303,12 +327,17 @@ class RealtimeBleStream {
     final id = _fileId;
     final bytes = _received;
     final sink = _sink;
+    final firstSeq = _firstSeq;
+    final marks = _markSeqs.toList()..sort();
     // Detach synchronously so late BLE slices cannot write to a sink while it
     // is being flushed/closed. The stop timer and file-done packet can race.
     _sink = null;
     _fileId = null;
     _path = null;
     _received = 0;
+    _firstSeq = null;
+    _markSeqs.clear();
+    onTransferActiveChanged?.call(false);
     try {
       await sink?.flush();
       await sink?.close();
@@ -317,6 +346,13 @@ class RealtimeBleStream {
 
     _log('finalize reason=$reason path=$path bytes=$bytes');
     if (path != null && bytes > 0) {
+      if (id != null && marks.isNotEmpty && firstSeq != null) {
+        final offsets = marks
+            .where((seq) => seq >= firstSeq)
+            .map((seq) => (seq - firstSeq) * OfflineFileEntry.frameDurationMs)
+            .toList();
+        await saveRecordingHighlights(path, id, offsets);
+      }
       _emit(
         RealtimeStreamState(
           active: keepActive,

@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import '../protocol/commands.dart';
 import '../protocol/frame.dart';
 import '../protocol/models.dart';
 import 'advertisement.dart';
@@ -34,6 +36,18 @@ class BleService {
   /// True while [connect] is in progress (suppresses spurious disconnect UI).
   bool _connecting = false;
 
+  /// On iOS, background BLE scans MUST filter by service UUID (`withServices: []`
+  /// delivers zero advertisements in the background).
+  bool backgroundScan = false;
+
+  /// True while `BleFilePull` or `RealtimeBleStream` is actively consuming slices.
+  bool hasActiveTransferConsumer = false;
+
+  /// Timestamp of the last stray `1A/08` / `1A/12` slice received with no active
+  /// consumer (recorder still draining a cancelled transfer).
+  DateTime? lastStraySliceAt;
+  int straySliceCount = 0;
+
   /// Raw ads seen this scan (for diagnostics).
   int adsSeen = 0;
 
@@ -48,6 +62,49 @@ class BleService {
   bool get isConnected => _device != null && _writeChar != null && _fullyReady;
   bool get isConnecting => _connecting;
   BluetoothDevice? get device => _device;
+
+  /// Current maximum ATT write payload in bytes (`mtu - 3`), or null when offline.
+  int? get currentWriteLimit {
+    final d = _device;
+    if (d == null || !isConnected) return null;
+    final mtu = d.mtuNow;
+    return max(20, mtu - 3);
+  }
+
+  /// True when the link is still at the default 20-byte write limit (common on
+  /// iOS CoreBluetooth state-restored links before MTU negotiation finishes).
+  bool get isLowMtu {
+    final limit = currentWriteLimit;
+    return limit != null && limit <= 20;
+  }
+
+  /// Whether a failed `2E/01` ECDH handshake should drop and re-establish the
+  /// BLE connection instead of retrying on a stale/low-MTU link.
+  bool get shouldDropOnHandshakeFailure =>
+      isLowMtu || (Platform.isIOS && _device != null);
+
+  /// Elapsed time since the last unconsumed `1A/08` / `1A/12` slice, or null.
+  Duration? straySliceAge({DateTime? now}) {
+    final last = lastStraySliceAt;
+    if (last == null) return null;
+    return (now ?? DateTime.now()).difference(last);
+  }
+
+  /// Wait briefly for CoreBluetooth MTU negotiation to exceed the 20-byte
+  /// default before sending the 75-byte `2E/01` ECDH handshake.
+  Future<int?> waitForUsableMtu({
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    if (!isConnected) return null;
+    final deadline = DateTime.now().add(timeout);
+    while (true) {
+      final limit = currentWriteLimit;
+      if (limit == null || limit > 20 || !DateTime.now().isBefore(deadline)) {
+        return limit;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+  }
 
   void _log(String msg) {
     debugPrint('[BLE] $msg');
@@ -213,15 +270,22 @@ class BleService {
       _scanController.add(list);
     });
 
-    // IMPORTANT: on macOS, `withServices: [D3200]` often returns **zero**
-    // results without error (service UUID only in scan response / not filtered).
-    // Always open-scan and filter in software — matches practical Feishu behavior
-    // when the OS filter is unreliable.
+    // IMPORTANT: on macOS (and foreground iOS), `withServices: [D3200]` can
+    // miss advertisements whose service UUID is only in the scan response, so
+    // foreground scans stay open and filter in software. On iOS in the
+    // background, CoreBluetooth requires an explicit service UUID filter or it
+    // delivers zero advertisements.
+    final filterServices = Platform.isIOS && backgroundScan
+        ? <Guid>[AnkerUuids.d3200Service]
+        : const <Guid>[];
     _log(
-      'Open BLE scan (software filter for ${AnkerUuids.d3200Service.str128}, '
-      'soundcore devices only)…',
+      filterServices.isEmpty
+          ? 'Open BLE scan (software filter for ${AnkerUuids.d3200Service.str128}, '
+                'soundcore devices only)…'
+          : 'Background BLE scan (service filter ${AnkerUuids.d3200Service.str128})…',
     );
     await FlutterBluePlus.startScan(
+      withServices: filterServices,
       timeout: timeout,
       androidUsesFineLocation: true,
       // continuousDuplicates helps catch intermittent ads on Apple platforms
@@ -497,6 +561,8 @@ class BleService {
 
     _writeChar = write;
     _rxBuffer.clear();
+    lastStraySliceAt = null;
+    straySliceCount = 0;
 
     // Enable notify with a short retry — occasional macOS flake.
     Object? notifyErr;
@@ -574,6 +640,13 @@ class BleService {
     _rxBuffer.addAll(data);
     final packets = ProtocolFrame.processBuffer(_rxBuffer);
     for (final p in packets) {
+      if (!hasActiveTransferConsumer &&
+          (p.cmdType == RxCmd.transportType ||
+              p.cmdType == RxCmd.transportTypeAlt) &&
+          (p.cmdId == RxCmd.fileSliceId || p.cmdId == RxCmd.fileSliceMarkId)) {
+        lastStraySliceAt = DateTime.now();
+        straySliceCount++;
+      }
       _log('RX $p  ${p.raw.toHex()}');
       _packetController.add(p);
     }
@@ -584,6 +657,14 @@ class BleService {
     if (c == null || !_fullyReady) throw StateError('未连接');
     _log('TX ${frame.toHex()}');
     final withoutResp = c.properties.writeWithoutResponse;
+    final limit = currentWriteLimit;
+    if (withoutResp && limit != null && frame.length > limit) {
+      for (var start = 0; start < frame.length; start += limit) {
+        final end = min(start + limit, frame.length);
+        await c.write(frame.sublist(start, end), withoutResponse: true);
+      }
+      return;
+    }
     await c.write(frame, withoutResponse: withoutResp);
   }
 
@@ -598,11 +679,19 @@ class BleService {
     _device = null;
     _writeChar = null;
     _rxBuffer.clear();
+    lastStraySliceAt = null;
+    straySliceCount = 0;
     final wasReady = _fullyReady;
     _fullyReady = false;
     if (emitDisconnect && wasReady) {
       _emitConnection(false);
     }
+  }
+
+  /// Tear down a stale/broken BLE connection without triggering normal
+  /// disconnect storms (caller immediately handles reconnect).
+  Future<void> dropConnection() async {
+    await _cleanupSession(emitDisconnect: false);
   }
 
   Future<void> disconnect() async {
