@@ -18,5 +18,8 @@ import UIKit
     RecordingShortcutBridge.shared.configure(
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
+    BackgroundPlaybackBridge.shared.configure(
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
   }
 }

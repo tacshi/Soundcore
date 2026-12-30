@@ -14,6 +14,9 @@ import '../../state/recorder_controller.dart';
 import '../../theme/app_theme.dart';
 import '../widgets/inline_player.dart';
 import '../widgets/scan_sheet.dart';
+import '../widgets/widgets.dart';
+import 'audio_clip_editor_screen.dart';
+import 'files_screen.dart';
 
 class RecordingDetailScreen extends StatefulWidget {
   const RecordingDetailScreen({super.key, required this.reference});
@@ -82,12 +85,37 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
     }
   }
 
+  Future<void> _openClipEditor(RecordingViewData recording) async {
+    final path = recording.path;
+    if (path == null || recording.audioLocked) return;
+    if (path.endsWith('.opus.bin')) {
+      _notice('这是加密的原始文件，下载解密后的录音才能剪辑');
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        // Naming/arguments let the shell treat the editor as part of the
+        // source recording's route: the compact player stays hidden and its
+        // tap cannot pop back past the editor, discarding the selection.
+        settings: RouteSettings(
+          name: 'clip/${recording.reference.key}',
+          arguments: recording.reference,
+        ),
+        builder: (_) => AudioClipEditorScreen(
+          path: path,
+          fileId: recording.reference.fileId,
+          title: recording.title,
+        ),
+      ),
+    );
+  }
+
   Future<void> _rename(RecordingViewData recording) async {
     final path = recording.path;
     if (path == null || recording.audioLocked) return;
     final label = await showDialog<String>(
       context: context,
-      builder: (_) => _NameDialog(
+      builder: (_) => NameDialog(
         title: '重命名录音',
         label: '录音名称',
         initialName: ExportCatalog.editableLabelFromPath(path),
@@ -220,7 +248,7 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
     if (speaker == null || !mounted) return;
     final name = await showDialog<String>(
       context: context,
-      builder: (_) => _NameDialog(
+      builder: (_) => NameDialog(
         title: '重命名说话人',
         label: '说话人姓名',
         initialName: speaker.displayLabel,
@@ -342,6 +370,8 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
             tooltip: '更多操作',
             onSelected: (action) {
               switch (action) {
+                case 'clip':
+                  _openClipEditor(recording);
                 case 'rename':
                   _rename(recording);
                 case 'save':
@@ -353,6 +383,11 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
               }
             },
             itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'clip',
+                enabled: fileReady && !recording.path!.endsWith('.opus.bin'),
+                child: const Text('剪辑录音'),
+              ),
               PopupMenuItem(
                 value: 'rename',
                 enabled: fileReady,
@@ -554,19 +589,33 @@ class _RecordingDetailScreenState extends State<RecordingDetailScreen> {
       bottomNavigationBar: recording.live || recording.audioLocked
           ? _LiveControls(recording: recording)
           : fileReady
-          ? Material(
-              color: AppColors.bgCard,
-              child: SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                  child: Center(
-                    heightFactor: 1,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 720),
-                      child: InlinePlayer(
-                        path: recording.path!,
-                        fileId: recording.reference.fileId,
+          ? DecoratedBox(
+              decoration: const BoxDecoration(
+                color: AppColors.bgCard,
+                border: Border(top: BorderSide(color: AppColors.border)),
+                boxShadow: [
+                  BoxShadow(
+                    color: Color(0x0A0F172A),
+                    blurRadius: 12,
+                    offset: Offset(0, -2),
+                  ),
+                ],
+              ),
+              child: Material(
+                color: Colors.transparent,
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
+                    child: Center(
+                      heightFactor: 1,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 720),
+                        child: InlinePlayer(
+                          path: recording.path!,
+                          fileId: recording.reference.fileId,
+                          onClip: () => _openClipEditor(recording),
+                        ),
                       ),
                     ),
                   ),
@@ -787,7 +836,7 @@ class _LiveControls extends StatelessWidget {
               if (recording.live && c.recording)
                 FilledButton.icon(
                   key: const ValueKey('pause-recording'),
-                  onPressed: c.phase == AppPhase.busy ? null : c.pauseRecord,
+                  onPressed: c.phase == AppPhase.busy ? null : c.stopRecord,
                   icon: const Icon(Icons.stop_rounded),
                   label: const Text('停止'),
                 ),
@@ -1139,6 +1188,7 @@ class _DeviceDownload extends StatelessWidget {
     if (id == null) return const SizedBox.shrink();
     final file = c.files.where((file) => file.fileId == id).firstOrNull;
     final downloading = c.activeBleDownloadFileId == id;
+    final openingWifi = c.wifiExportStarting || c.isWifiExportSession;
     return Padding(
       padding: const EdgeInsets.only(bottom: 20),
       child: Column(
@@ -1160,6 +1210,26 @@ class _DeviceDownload extends StatelessWidget {
                   : '下载录音',
             ),
           ),
+          if (c.connected && file != null) ...[
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: c.canStartWifiExport && !recording.audioLocked
+                  ? () => startWifiExport(
+                      context,
+                      c,
+                      files: [file],
+                      showErrorToast: true,
+                    )
+                  : null,
+              icon: const Icon(Icons.wifi_rounded),
+              label: Text(openingWifi ? '正在开启 Wi-Fi…' : '通过 Wi-Fi 下载'),
+            ),
+            if (openingWifi)
+              TextButton(
+                onPressed: c.cancelWifiExport,
+                child: const Text('取消 Wi-Fi 下载'),
+              ),
+          ],
           if (downloading) ...[
             const SizedBox(height: 12),
             const LinearProgressIndicator(minHeight: 3),
@@ -1195,67 +1265,6 @@ class _ProcessingStatus extends StatelessWidget {
       ),
     );
   }
-}
-
-class _NameDialog extends StatefulWidget {
-  const _NameDialog({
-    required this.title,
-    required this.label,
-    required this.initialName,
-    required this.maxLength,
-    required this.validate,
-    this.inputKey,
-  });
-  final String title;
-  final String label;
-  final String initialName;
-  final int maxLength;
-  final String Function(String) validate;
-  final Key? inputKey;
-  @override
-  State<_NameDialog> createState() => _NameDialogState();
-}
-
-class _NameDialogState extends State<_NameDialog> {
-  late final _input = TextEditingController(text: widget.initialName);
-  String? _error;
-  @override
-  void dispose() {
-    _input.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    try {
-      Navigator.pop(context, widget.validate(_input.text));
-    } on ArgumentError catch (error) {
-      setState(() => _error = error.message?.toString());
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.title),
-    content: TextField(
-      key: widget.inputKey,
-      controller: _input,
-      autofocus: true,
-      maxLength: widget.maxLength,
-      decoration: InputDecoration(
-        labelText: widget.label,
-        errorText: _error,
-        counterText: '',
-      ),
-      onSubmitted: (_) => _submit(),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
-      ),
-      FilledButton(onPressed: _submit, child: const Text('保存')),
-    ],
-  );
 }
 
 class _TranslationDialog extends StatefulWidget {

@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../ai/stt_types.dart';
 import '../../protocol/models.dart';
+import '../../state/export_catalog.dart';
 import '../../state/recorder_controller.dart';
 import '../recording_navigation.dart';
 import '../../theme/app_theme.dart';
@@ -167,6 +168,9 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
   bool _selecting = false;
   bool _saving = false;
   bool _deleting = false;
+  bool _renaming = false;
+
+  bool get _busy => _saving || _deleting || _renaming;
 
   void _toggleSelecting() {
     setState(() {
@@ -175,8 +179,53 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
     });
   }
 
+  Future<void> _renameSelected(BuildContext context) async {
+    if (_selected.length != 1 || _busy) return;
+    final path = _selected.single;
+    final label = await showDialog<String>(
+      context: context,
+      builder: (_) => NameDialog(
+        title: '重命名录音',
+        label: '录音名称',
+        initialName: ExportCatalog.editableLabelFromPath(path),
+        maxLength: 100,
+        inputKey: const ValueKey('local-rename-input'),
+        validate: (value) {
+          ExportCatalog.renamedFileName(path, value);
+          return value.trim();
+        },
+      ),
+    );
+    if (label == null || !context.mounted) return;
+
+    setState(() => _renaming = true);
+    try {
+      await context.read<RecorderController>().renameLocalExport(path, label);
+      if (!context.mounted) return;
+      setState(() {
+        _selecting = false;
+        _selected.clear();
+      });
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已重命名')));
+    } on StateError catch (error) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('无法重命名，请检查名称后重试')));
+    } finally {
+      if (mounted) setState(() => _renaming = false);
+    }
+  }
+
   Future<void> _saveSelected(BuildContext context) async {
-    if (_selected.isEmpty || _saving) return;
+    if (_selected.isEmpty || _busy) return;
     setState(() => _saving = true);
     try {
       final paths = await context
@@ -215,7 +264,7 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
   }
 
   Future<void> _deleteSelected(BuildContext context) async {
-    if (_selected.isEmpty || _saving || _deleting) return;
+    if (_selected.isEmpty || _busy) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -277,19 +326,24 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
             allSelected:
                 selectablePaths.isNotEmpty &&
                 _selected.length == selectablePaths.length,
+            showRename: true,
+            renaming: _renaming,
             saving: _saving,
             saveLabel: _saving ? '保存中…' : '保存所选',
-            onSelectAll: _saving || _deleting || selectablePaths.isEmpty
+            onSelectAll: _busy || selectablePaths.isEmpty
                 ? null
                 : () => setState(() => _selected.addAll(selectablePaths)),
-            onClear: _saving || _deleting || _selected.isEmpty
+            onClear: _busy || _selected.isEmpty
                 ? null
                 : () => setState(_selected.clear),
-            onCancel: _saving || _deleting ? null : _toggleSelecting,
-            onSave: _selected.isEmpty || _saving || _deleting
+            onCancel: _busy ? null : _toggleSelecting,
+            onRename: _selected.length != 1 || _busy
+                ? null
+                : () => _renameSelected(context),
+            onSave: _selected.isEmpty || _busy
                 ? null
                 : () => _saveSelected(context),
-            onDelete: _selected.isEmpty || _saving || _deleting
+            onDelete: _selected.isEmpty || _busy
                 ? null
                 : () => _deleteSelected(context),
             deleting: _deleting,
@@ -300,8 +354,7 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
             onRefresh: c.refreshLocalFiles,
             notificationPredicate: (notification) =>
                 !_selecting &&
-                !_saving &&
-                !_deleting &&
+                !_busy &&
                 !c.isLiveSession &&
                 !c.isExporting &&
                 !c.needsWifiJoin &&
@@ -328,14 +381,14 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
                         path: path,
                         selecting: _selecting,
                         selected: _selected.contains(path),
-                        onSelected: _saving || _deleting || !selectable(path)
+                        onSelected: _busy || !selectable(path)
                             ? null
                             : () => setState(() {
                                 if (!_selected.add(path)) {
                                   _selected.remove(path);
                                 }
                               }),
-                        onLongPress: _saving || _deleting || !selectable(path)
+                        onLongPress: _busy || !selectable(path)
                             ? null
                             : () {
                                 HapticFeedback.selectionClick();
@@ -359,6 +412,9 @@ class _SelectionToolbar extends StatelessWidget {
     required this.count,
     required this.saveLabel,
     required this.allSelected,
+    this.showRename = false,
+    this.renaming = false,
+    this.onRename,
     this.onSelectAll,
     this.onClear,
     this.onCancel,
@@ -370,6 +426,9 @@ class _SelectionToolbar extends StatelessWidget {
   final int count;
   final String saveLabel;
   final bool allSelected;
+  final bool showRename;
+  final bool renaming;
+  final VoidCallback? onRename;
   final VoidCallback? onSelectAll;
   final VoidCallback? onClear;
   final VoidCallback? onCancel;
@@ -436,6 +495,15 @@ class _SelectionToolbar extends StatelessWidget {
               ),
             ),
           ),
+          if (showRename)
+            IconButton(
+              tooltip: renaming ? '重命名中…' : '重命名',
+              style: iconButtonStyle,
+              onPressed: onRename,
+              icon: renaming
+                  ? _progress()
+                  : const Icon(Icons.drive_file_rename_outline_rounded),
+            ),
           IconButton(
             tooltip: saveLabel,
             style: iconButtonStyle,
@@ -499,6 +567,32 @@ class _DeviceFilesTab extends StatelessWidget {
     ).showSnackBar(SnackBar(content: Text('已删除 $deleted 个设备端录音')));
   }
 
+  Future<void> _deleteOne(
+    BuildContext context,
+    RecorderController controller,
+    OfflineFileEntry file,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('删除设备端录音？'),
+        content: const Text('将永久删除设备上的这条录音，此操作无法撤销。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('删除', style: TextStyle(color: AppColors.coral)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    await controller.deleteFile(file.fileId);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.watch<RecorderController>();
@@ -511,17 +605,34 @@ class _DeviceFilesTab extends StatelessWidget {
           )
           .audioLocked,
     );
-    final anyDownloadLocked = c.unexportedFiles.any(
+    final downloadableTargets = c.unexportedFiles.where(
       (file) =>
-          c.recordingView(RecordingReference(fileId: file.fileId)).audioLocked,
+          !c.recordingView(RecordingReference(fileId: file.fileId)).audioLocked,
     );
+    final canSelect =
+        !c.isExporting &&
+        !c.needsWifiJoin &&
+        !c.isWifiExportSession &&
+        !c.wifiExportStarting &&
+        c.phase != AppPhase.connecting &&
+        (c.phase != AppPhase.busy || c.bleDownloadActive);
+    // Device deletion yields a running auto-transfer inside the controller,
+    // so it stays available while auto-transfer (phase busy) is running —
+    // only a manual download, Wi-Fi session, or disconnect blocks it.
+    final canDeleteDevice =
+        c.connected &&
+        !c.isExporting &&
+        !c.needsWifiJoin &&
+        !c.isWifiExportSession &&
+        !c.wifiExportStarting &&
+        c.phase != AppPhase.connecting;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!c.selecting && downloadableCount > 0)
           OutlinedButton.icon(
-            onPressed: c.connected && !busy && !anyDownloadLocked
+            onPressed: c.canStartWifiExport && downloadableTargets.isNotEmpty
                 ? () => startWifiExport(context, c)
                 : null,
             icon: const Icon(Icons.wifi_rounded),
@@ -542,15 +653,22 @@ class _DeviceFilesTab extends StatelessWidget {
                     )
                     .every((file) => c.selectedFileIds.contains(file.fileId)),
             saveLabel: selectedDownloadableCount == 0 ? '所选已下载' : '下载所选',
-            onSelectAll: busy ? null : c.selectAllFiles,
-            onClear: busy || c.selectedFileIds.isEmpty
+            onSelectAll: !canSelect ? null : c.selectAllFiles,
+            onClear: !canSelect || c.selectedFileIds.isEmpty
                 ? null
                 : c.clearSelection,
-            onCancel: busy ? null : c.toggleSelecting,
-            onSave: busy || selectedLocked || selectedDownloadableCount == 0
+            onCancel: !canSelect ? null : c.toggleSelecting,
+            onSave:
+                !c.canStartWifiExport ||
+                    selectedLocked ||
+                    selectedDownloadableCount == 0
                 ? null
                 : () => startWifiExport(context, c),
-            onDelete: busy || selectedLocked || c.selectedFileIds.isEmpty
+            onDelete:
+                !canDeleteDevice ||
+                    c.downloadingFileId != null ||
+                    selectedLocked ||
+                    c.selectedFileIds.isEmpty
                 ? null
                 : () => _deleteSelected(context, c),
           ),
@@ -609,7 +727,7 @@ class _DeviceFilesTab extends StatelessWidget {
                         hasLocal: hasLocal,
                         downloading: downloading,
                         onTap: c.selecting
-                            ? (busy || locked
+                            ? (!canSelect || locked
                                   ? null
                                   : () => c.toggleFileSelected(f.fileId))
                             : () => RecordingNavigation.open(
@@ -619,7 +737,7 @@ class _DeviceFilesTab extends StatelessWidget {
                                   path: c.localPathFor(f.fileId),
                                 ),
                               ),
-                        onLongPress: busy || locked
+                        onLongPress: !canSelect || locked
                             ? null
                             : () {
                                 HapticFeedback.selectionClick();
@@ -636,9 +754,9 @@ class _DeviceFilesTab extends StatelessWidget {
                                 locked
                             ? null
                             : () => c.downloadFileOverBle(f),
-                        onDelete: busy || locked
+                        onDelete: !canDeleteDevice || locked
                             ? null
-                            : () => c.deleteFile(f.fileId),
+                            : () => _deleteOne(context, c, f),
                       );
                     },
                   ),
@@ -774,10 +892,24 @@ class _LocalExportCard extends StatelessWidget {
   }
 }
 
-/// Kick SoftAP export + join sheet (shared by Home / Files body).
-Future<void> startWifiExport(BuildContext context, RecorderController c) async {
-  final ep = await c.beginWifiExport();
-  if (ep == null || !context.mounted) return;
+/// Kick SoftAP export + join sheet (shared by Home / Files body / Detail).
+Future<void> startWifiExport(
+  BuildContext context,
+  RecorderController c, {
+  List<OfflineFileEntry>? files,
+  bool showErrorToast = false,
+}) async {
+  final ep = await c.beginWifiExport(files: files);
+  if (!context.mounted) return;
+  if (ep == null) {
+    final err = c.errorMessage;
+    if (showErrorToast && err != null && err.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(err), backgroundColor: AppColors.coral),
+      );
+    }
+    return;
+  }
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -1506,9 +1638,11 @@ class _DeviceFileTile extends StatelessWidget {
                 IconButton(
                   tooltip: '在设备上删除',
                   onPressed: onDelete,
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.delete_outline_rounded,
-                    color: AppColors.coral,
+                    color: onDelete == null
+                        ? AppColors.textMuted
+                        : AppColors.coral,
                   ),
                 ),
               ],

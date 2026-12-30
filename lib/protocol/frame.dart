@@ -58,18 +58,23 @@ class ProtocolFrame {
   static List<DecodedPacket> processBuffer(List<int> buffer) {
     final results = <DecodedPacket>[];
     var i = 0;
-    while (i + 10 <= buffer.length) {
-      // hunt for header
+    while (i + 4 <= buffer.length) {
+      // Hunt for header anywhere in the remaining bytes.
       var found = -1;
-      for (var j = i; j <= buffer.length - 10; j++) {
+      for (var j = i; j <= buffer.length - 4; j++) {
         if (isRxHeader(buffer, j)) {
           found = j;
           break;
         }
       }
-      if (found < 0) break;
+      if (found < 0) {
+        // Discard leading noise while preserving up to 3 trailing bytes that
+        // could be the start of a split `09 FF 00 00` header.
+        i = buffer.length > 3 ? buffer.length - 3 : 0;
+        break;
+      }
       i = found;
-      if (i + 9 > buffer.length) break;
+      if (i + 10 > buffer.length) break; // need at least a full minimal frame
       final totalLen = (buffer[i + 7] & 0xFF) | ((buffer[i + 8] & 0xFF) << 8);
       if (totalLen < 10) {
         i++;
@@ -79,8 +84,12 @@ class ProtocolFrame {
       final slice = buffer.sublist(i, i + totalLen);
       if (verifyChecksum(slice)) {
         results.add(DecodedPacket.fromBytes(slice));
+        i += totalLen;
+      } else {
+        // Checksum failed — could be a false `09 FF 00 00` sync inside a
+        // payload or a corrupted length field; advance by 1 byte to resync.
+        i += 1;
       }
-      i += totalLen;
     }
     // compact consumed
     if (i > 0 && i <= buffer.length) {
@@ -108,9 +117,14 @@ class DecodedPacket {
   int get successFlag => statusByte & 0x0F;
   int get highNibble => (statusByte & 0xF0) >> 4;
 
-  /// Firmware 03.56 refuses requests with a lone `FF` payload while the status
-  /// byte still reads success, so the payload is the only sign of refusal.
-  bool get isRejected => payload.length == 1 && payload[0] == 0xFF;
+  /// Firmware 03.56 / 03.6x refuses protected commands with a lone `FF`
+  /// (unauthorized) or `FE` (unbound / no binding key) payload while the
+  /// status byte still reads success.
+  bool get isUnauthorized => payload.length == 1 && payload[0] == 0xFF;
+
+  bool get isUnbound => payload.length == 1 && payload[0] == 0xFE;
+
+  bool get isRejected => isUnauthorized || isUnbound;
 
   bool get isSuccess => !isRejected && (successFlag == 1 || statusByte == 1);
 

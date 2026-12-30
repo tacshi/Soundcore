@@ -10,6 +10,8 @@ import 'package:pointycastle/export.dart';
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import '../audio/recording_highlights.dart';
+import '../ble/transfer_spool.dart';
 import '../crypto/device_crypto.dart';
 import '../protocol/commands.dart';
 import '../protocol/frame.dart';
@@ -143,42 +145,60 @@ class WifiExportService {
   static const softApStartupDelay = Duration(seconds: 10);
   static const webSocketReadyTimeout = Duration(seconds: 6);
   static const webSocketRetryDelay = Duration(milliseconds: 500);
+  static const defaultBareAckFallbackTimeout = Duration(seconds: 20);
+  static const defaultSoftApIp = '192.168.43.1';
+  static const defaultSoftApPort = 443;
 
-  /// Detect the device subnet without opening its single embedded WSS listener.
-  /// The Soundcore SDK checks the joined Wi-Fi network before connecting; a raw
-  /// TCP probe can occupy port 443 while the device waits for a TLS handshake.
-  static Future<bool> isOnSoftApNetwork(WifiEndpoint ep) async {
+  /// Find the local IPv4 address sharing the device SoftAP `/24` subnet so
+  /// WebSocket and UDP keepalive sockets can bind directly to the Wi-Fi
+  /// interface (preventing iOS from routing no-internet SoftAP traffic over
+  /// cellular).
+  static Future<InternetAddress?> localSoftApAddress(String deviceIp) async {
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
-      return sharesIpv4Subnet(
-        ep.ip,
+      final ip = findSoftApLocalIp(
+        deviceIp,
         interfaces.expand(
           (interface) => interface.addresses.map((a) => a.address),
         ),
       );
+      return ip == null ? null : InternetAddress.tryParse(ip);
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
+  /// Detect the device subnet without opening its single embedded WSS listener.
+  /// The Soundcore SDK checks the joined Wi-Fi network before connecting; a raw
+  /// TCP probe can occupy port 443 while the device waits for a TLS handshake.
+  static Future<bool> isOnSoftApNetwork(WifiEndpoint ep) async =>
+      await localSoftApAddress(ep.ip) != null;
+
   @visibleForTesting
-  static bool sharesIpv4Subnet(String deviceIp, Iterable<String> localIps) {
+  static String? findSoftApLocalIp(String deviceIp, Iterable<String> localIps) {
     final device = InternetAddress.tryParse(deviceIp);
-    if (device == null || device.type != InternetAddressType.IPv4) return false;
+    if (device == null || device.type != InternetAddressType.IPv4) return null;
     final target = device.rawAddress;
-    return localIps.any((address) {
+    for (final address in localIps) {
       final local = InternetAddress.tryParse(address);
-      if (local == null || local.type != InternetAddressType.IPv4) return false;
+      if (local == null || local.type != InternetAddressType.IPv4) continue;
       final bytes = local.rawAddress;
-      return bytes[0] == target[0] &&
+      if (bytes[0] == target[0] &&
           bytes[1] == target[1] &&
           bytes[2] == target[2] &&
-          bytes[3] != target[3];
-    });
+          bytes[3] != target[3]) {
+        return address;
+      }
+    }
+    return null;
   }
+
+  @visibleForTesting
+  static bool sharesIpv4Subnet(String deviceIp, Iterable<String> localIps) =>
+      findSoftApLocalIp(deviceIp, localIps) != null;
 
   /// Match the exact RFC 6455 handshake emitted by the SDK's OkHttp client
   /// (`okhttp/3.12.13.18` — see decompiled `vv7.d.a()` /
@@ -269,14 +289,19 @@ class WifiExportService {
   WebSocketChannel? _ws;
   HttpClient? _wsClient;
   StreamSubscription? _wsSub;
+  bool _wsClosed = false;
   RawDatagramSocket? _udp;
   Timer? _udpTimer;
   final _rxBuffer = <int>[];
   Completer<void>? _fileDone;
   Completer<FileHeadInfo>? _fileHead;
-  IOSink? _fileSink;
+  TransferSpool? _spool;
   int _sliceBytes = 0;
   int _expectedSize = 0;
+  int? _headSize;
+  int? _headErrorCode;
+  bool _headReceived = false;
+  bool _decryptFailed = false;
   bool _cancelled = false;
   Completer<void> _cancelSignal = Completer<void>();
   String? _activeFileId;
@@ -284,7 +309,6 @@ class WifiExportService {
   int? _mismatchedHeadId;
   bool _decryptEnabled = false;
   int _decryptedChunks = 0;
-  int _rawFallbackChunks = 0;
 
   void _emit(ExportProgress p) {
     _progress = p;
@@ -320,10 +344,17 @@ class WifiExportService {
   }
 
   /// Step 1–2: open SoftAP over BLE and wait for IP:port.
+  ///
+  /// The recorder sometimes replies to `1A/05` with a bare 10-byte success ACK
+  /// first (or only sends that bare ACK if the SoftAP is already up from an
+  /// earlier unfinished attempt). Wait up to [bareAckFallbackTimeout] for a
+  /// packet carrying the address; if none arrives after a bare ACK, fall back
+  /// to the recorder's standard `192.168.43.1:443` endpoint.
   Future<WifiEndpoint> openSoftAp({
     String? ssid,
     String? password,
     Duration timeout = const Duration(seconds: 45),
+    Duration bareAckFallbackTimeout = defaultBareAckFallbackTimeout,
     Duration startupDelay = softApStartupDelay,
     Future<void> Function()? onConfigured,
   }) async {
@@ -344,14 +375,38 @@ class WifiExportService {
 
     await _bleSub?.cancel();
     _wifiConfigCompleter = Completer<WifiEndpoint>();
+    Timer? bareAckFallbackTimer;
     _bleSub = blePackets.listen((pkt) {
+      if (pkt.cmdType != RxCmd.transportType ||
+          pkt.cmdId != RxCmd.wifiConfigId) {
+        return;
+      }
       final ep = parseWifiConfigPacket(pkt, ssid: s, password: pw);
       if (ep != null && !(_wifiConfigCompleter?.isCompleted ?? true)) {
+        bareAckFallbackTimer?.cancel();
         _log('SoftAP ready: $ep');
         _wifiConfigCompleter!.complete(ep);
-      } else if (pkt.cmdType == RxCmd.transportType &&
-          pkt.cmdId == RxCmd.wifiConfigId &&
-          !pkt.isSuccess) {
+      } else if (pkt.isSuccess) {
+        // Bare 1A/05 success ACK without IP/port: keep waiting for the address
+        // frame, then fall back to 192.168.43.1:443 if the hotspot is already up.
+        _log(
+          '1A/05 bare ACK without address (${pkt.raw.length}B); '
+          'waiting up to ${bareAckFallbackTimeout.inSeconds}s for endpoint',
+        );
+        bareAckFallbackTimer ??= Timer(bareAckFallbackTimeout, () {
+          if (!(_wifiConfigCompleter?.isCompleted ?? true)) {
+            final fallback = WifiEndpoint(
+              ssid: s,
+              password: pw,
+              ip: defaultSoftApIp,
+              port: defaultSoftApPort,
+            );
+            _log('1A/05 address did not follow bare ACK — using $fallback');
+            _wifiConfigCompleter!.complete(fallback);
+          }
+        });
+      } else {
+        bareAckFallbackTimer?.cancel();
         if (!(_wifiConfigCompleter?.isCompleted ?? true)) {
           _wifiConfigCompleter!.completeError(
             StateError('设备拒绝 Wi‑Fi 配置（flag=${pkt.successFlag}）'),
@@ -366,6 +421,7 @@ class WifiExportService {
 
     try {
       final ep = await _wifiConfigCompleter!.future.timeout(timeout);
+      bareAckFallbackTimer?.cancel();
       _emit(
         _progress.copyWith(
           phase: ExportPhase.awaitJoin,
@@ -386,6 +442,7 @@ class WifiExportService {
       _emit(_progress.copyWith(message: '设备热点已就绪，请加入「$s」'));
       return ep;
     } on TimeoutException {
+      bareAckFallbackTimer?.cancel();
       _emit(
         _progress.copyWith(
           phase: ExportPhase.error,
@@ -394,6 +451,8 @@ class WifiExportService {
         ),
       );
       rethrow;
+    } finally {
+      bareAckFallbackTimer?.cancel();
     }
   }
 
@@ -419,14 +478,18 @@ class WifiExportService {
     );
 
     try {
-      await _connectWs(endpoint, useSsl: useSsl);
-      _startUdpKeepalive(endpoint.ip);
+      final localAddr = await localSoftApAddress(endpoint.ip);
+      await _connectWs(endpoint, useSsl: useSsl, localAddress: localAddr);
+      _startUdpKeepalive(endpoint.ip, localAddress: localAddr);
 
       final outDir = await _exportDir();
       _log('Export dir: ${outDir.path}');
 
+      final failedIds = <int>[];
+      Object? lastFileError;
+
       for (var i = 0; i < files.length; i++) {
-        if (_cancelled) break;
+        if (_cancelled || _wsClosed) break;
         final f = files[i];
         _emit(
           _progress.copyWith(
@@ -439,21 +502,34 @@ class WifiExportService {
             bytesExpected: f.payloadBytes,
           ),
         );
-        final path = await _transferOne(f, outDir);
-        if (path != null) {
-          saved.add(path);
-          _emit(
-            _progress.copyWith(
-              savedPaths: List.unmodifiable(saved),
-              message: '已保存 ${p.basename(path)}',
-              currentFileIndex: i + 1,
-              bytesReceived: f.payloadBytes,
-            ),
-          );
+        try {
+          final path = await _transferOne(f, outDir);
+          if (path != null) {
+            saved.add(path);
+            _emit(
+              _progress.copyWith(
+                savedPaths: List.unmodifiable(saved),
+                message: '已保存 ${p.basename(path)}',
+                currentFileIndex: i + 1,
+                bytesReceived: f.payloadBytes,
+              ),
+            );
+          }
+        } catch (fileError) {
+          if (_cancelled) break;
+          failedIds.add(f.fileId);
+          lastFileError = fileError;
+          _log('Wi-Fi file ${f.fileId} failed: $fileError');
+          if (_wsClosed) break;
+          // Continue transferring remaining files in the batch when the
+          // WebSocket link is still healthy.
         }
       }
 
       if (_cancelled) return saved;
+      if (saved.isEmpty && lastFileError != null) {
+        throw lastFileError;
+      }
 
       // Close transfer session
       try {
@@ -464,12 +540,20 @@ class WifiExportService {
         _ws?.sink.add(_buildTransferCompleteHex());
       } catch (_) {}
 
+      final partialError = failedIds.isEmpty
+          ? null
+          : '有 ${failedIds.length} 个文件未完成（已保留断点），请稍后重试';
       _emit(
         _progress.copyWith(
           phase: ExportPhase.done,
-          message: saved.isEmpty ? '未保存任何文件' : '已导出 ${saved.length} 个文件',
+          message: saved.isEmpty
+              ? '未保存任何文件'
+              : failedIds.isEmpty
+              ? '已导出 ${saved.length} 个文件'
+              : '已导出 ${saved.length} 个文件（${failedIds.length} 个未完成）',
           currentFileIndex: files.length,
           savedPaths: List.unmodifiable(saved),
+          error: partialError,
         ),
       );
       return saved;
@@ -539,7 +623,49 @@ class WifiExportService {
     return dir;
   }
 
-  Future<void> _connectWs(WifiEndpoint ep, {required bool useSsl}) async {
+  /// Configure [client] to bypass proxies and, when [localAddress] is known,
+  /// pin TCP/TLS connections to the local SoftAP Wi-Fi interface so iOS/mobile
+  /// stacks never route no-internet SoftAP traffic over cellular.
+  @visibleForTesting
+  static void configureSoftApHttpClient(
+    HttpClient client, {
+    InternetAddress? localAddress,
+  }) {
+    client.findProxy = (_) => 'DIRECT';
+    client.badCertificateCallback = (cert, host, port) => true;
+    client.connectionTimeout = const Duration(seconds: 12);
+    if (localAddress != null) {
+      client.connectionFactory =
+          (Uri uri, String? proxyHost, int? proxyPort) async {
+            final port = uri.hasPort
+                ? uri.port
+                : (uri.isScheme('https') ? 443 : 80);
+            final rawTask = await Socket.startConnect(
+              uri.host,
+              port,
+              sourceAddress: localAddress,
+            );
+            if (!uri.isScheme('https')) return rawTask;
+            final secureFuture = rawTask.socket.then(
+              (tcp) => SecureSocket.secure(
+                tcp,
+                host: uri.host,
+                onBadCertificate: (_) => true,
+              ),
+            );
+            return ConnectionTask.fromSocket<Socket>(
+              secureFuture,
+              rawTask.cancel,
+            );
+          };
+    }
+  }
+
+  Future<void> _connectWs(
+    WifiEndpoint ep, {
+    required bool useSsl,
+    InternetAddress? localAddress,
+  }) async {
     // Match the Soundcore SDK: retry the configured protocol three times, two
     // seconds apart. Port 443 is WSS; falling back to plain WS only adds long
     // waits and predictable connection resets.
@@ -549,7 +675,10 @@ class WifiExportService {
       for (var attempt = 1; attempt <= 3; attempt++) {
         if (_cancelled) throw StateError('cancelled');
         final url = '$scheme://${ep.ip}:${ep.port}';
-        _log('WS connect $url attempt $attempt/3');
+        _log(
+          'WS connect $url attempt $attempt/3'
+          '${localAddress != null ? " via ${localAddress.address}" : ""}',
+        );
         _emit(
           _progress.copyWith(
             phase: ExportPhase.connectingWs,
@@ -560,8 +689,7 @@ class WifiExportService {
         HttpClient? client;
         try {
           client = HttpClient();
-          client.badCertificateCallback = (cert, host, port) => true;
-          client.connectionTimeout = const Duration(seconds: 12);
+          configureSoftApHttpClient(client, localAddress: localAddress);
           _wsClient = client;
           final socket = connectSdkWebSocket(url, client);
           candidate = IOWebSocketChannel(socket);
@@ -572,10 +700,17 @@ class WifiExportService {
           ]);
           if (_cancelled) throw StateError('cancelled');
           _rxBuffer.clear();
+          _wsClosed = false;
           _wsSub = candidate.stream.listen(
             _onWsData,
-            onError: (e) => _log('WS error: $e'),
-            onDone: () => _log('WS closed'),
+            onError: (e) {
+              _log('WS error: $e');
+              _wsClosed = true;
+            },
+            onDone: () {
+              _log('WS closed');
+              _wsClosed = true;
+            },
             cancelOnError: false,
           );
           _log('WS connected via $url');
@@ -603,10 +738,13 @@ class WifiExportService {
     throw StateError('WebSocket connect failed: $lastErr');
   }
 
-  void _startUdpKeepalive(String ip) {
+  void _startUdpKeepalive(String ip, {InternetAddress? localAddress}) {
     () async {
       try {
-        _udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+        _udp = await RawDatagramSocket.bind(
+          localAddress ?? InternetAddress.anyIPv4,
+          0,
+        );
         final addr = InternetAddress(ip);
         final payload = utf8.encode('soundcore-keep-alive-unicast');
         void ping() {
@@ -668,7 +806,11 @@ class WifiExportService {
       return;
     }
 
-    if (_mismatchedHeadId != null) return;
+    if (_mismatchedHeadId != null ||
+        _decryptFailed ||
+        (_headErrorCode != null && _headErrorCode != 0)) {
+      return;
+    }
 
     if (pkt.cmdId == RxCmd.fileHeadId) {
       final head = FileHeadInfo.parse(pkt);
@@ -686,11 +828,22 @@ class WifiExportService {
         }
         return;
       }
+      if (head.errorCode > 0 && head.errorCode != 0xFF) {
+        // Non-zero device error (e.g. err=1 not found, err=4 busy): do not
+        // install a decryptor or accept stray slices for this attempt.
+        _headErrorCode = head.errorCode;
+        _log('File head error=${head.errorCode} for $requested');
+        if (!(_fileHead?.isCompleted ?? true)) {
+          _fileHead!.complete(head);
+        }
+        return;
+      }
       _setupDecryptor(head, pkt.raw);
       if (!(_fileHead?.isCompleted ?? true)) {
         _fileHead!.complete(head);
       }
-      if (head.fileSize > 0) {
+      if (!_decryptFailed && head.fileSize > 0) {
+        _headSize = head.fileSize;
         _expectedSize = OfflineFileEntry.payloadBytesForHeadSize(head.fileSize);
         _emit(_progress.copyWith(bytesExpected: _expectedSize));
       }
@@ -698,11 +851,20 @@ class WifiExportService {
     }
 
     if (pkt.cmdId == RxCmd.fileSliceId || pkt.cmdId == RxCmd.fileSliceMarkId) {
+      // Never store slices before a valid matching head has unlocked the file
+      // decryption key (prevents leftover or undecryptable ciphertext from
+      // corrupting the spool).
+      if (!_headReceived || !_decryptEnabled) return;
       _writeSlices(pkt.raw);
       return;
     }
 
     if (pkt.cmdId == RxCmd.fileDoneId) {
+      if (!_headReceived) return;
+      if (pkt.payload.length >= 9 && _requestedFileId != null) {
+        final doneId = readU32Le(pkt.payload, 5);
+        if (doneId != 0 && doneId != _requestedFileId) return;
+      }
       _log('File done signal');
       if (!(_fileDone?.isCompleted ?? true)) {
         _fileDone!.complete();
@@ -713,12 +875,14 @@ class WifiExportService {
   void _setupDecryptor(FileHeadInfo head, Uint8List raw) {
     final secret = AudioFileSecretKey.parseFrame(raw);
     if (secret == null) {
-      _log('File head too short for keys — writing raw chunks');
+      _log('File head too short for keys (${raw.length}B) — rejecting');
       _decryptEnabled = false;
+      _decryptFailed = true;
       return;
     }
     final id = '${secret.fileId}';
     _activeFileId = id;
+    crypto.clearFile(id);
     final ok = crypto.initFileDecrypt(
       fileId: id,
       encryptedFileKey: secret.encryptedFileKey,
@@ -727,48 +891,30 @@ class WifiExportService {
     );
     _decryptEnabled = ok;
     if (!ok) {
-      _log('Decrypt init failed (session=${crypto.hasSession}) — raw fallback');
+      _decryptFailed = true;
+      _log('Decrypt init failed (session=${crypto.hasSession}) — rejecting');
     } else {
+      _headReceived = true;
       _log('Decrypt ready for file $id');
     }
   }
 
   void _writeSlices(Uint8List frame) {
-    // Layout after offset 9: repeated [seq u32 LE][flags u8][160 data][pad u8?]
-    // Feishu processes 166-byte units while length allows.
-    var i = 9;
+    final spool = _spool;
     final fileId = _activeFileId;
-    while (frame.length - i >= 165) {
-      final seq = readU32Le(frame, i);
-      i += 4;
-      // flags
-      i += 1;
-      final dataEnd = i + 160;
-      if (dataEnd > frame.length) break;
-      final chunk = Uint8List.fromList(frame.sublist(i, dataEnd));
-      i = dataEnd;
-      // optional trailing pad byte in 166-unit stride
-      if (i < frame.length) {
-        i += 1;
-      }
-
-      Uint8List out = chunk;
-      if (_decryptEnabled && fileId != null) {
-        final plain = crypto.decryptChunk(
-          fileId: fileId,
-          sequence: seq,
-          data: chunk,
-        );
-        if (plain != null) {
-          out = plain;
-          _decryptedChunks++;
-        } else {
-          _rawFallbackChunks++;
-        }
-      }
-
-      _fileSink?.add(out);
-      _sliceBytes += out.length;
+    if (spool == null || !_headReceived || !_decryptEnabled || fileId == null) {
+      return;
+    }
+    for (final slice in parseAudioSlices(frame)) {
+      final plain = crypto.decryptChunk(
+        fileId: fileId,
+        sequence: slice.seq,
+        data: slice.data,
+      );
+      if (plain == null) continue;
+      _decryptedChunks++;
+      spool.put(slice.seq, plain, flags: slice.flags);
+      _sliceBytes = spool.count * OfflineFileEntry.payloadBytesPerFrame;
       _emit(
         _progress.copyWith(
           bytesReceived: _sliceBytes,
@@ -781,24 +927,23 @@ class WifiExportService {
   }
 
   Future<String?> _transferOne(OfflineFileEntry file, Directory outDir) async {
-    // Prefer .opus when decrypting; keep .bin suffix if forced raw.
     final baseName = '${file.fileId}';
-    final pathOpus = p.join(outDir.path, '$baseName.opus');
-    final pathRaw = p.join(outDir.path, '$baseName.opus.bin');
-    // Start as opus; rename if we never decrypted.
-    var path = pathOpus;
-    final ioFile = File(path);
-    _fileSink = ioFile.openWrite();
-    _sliceBytes = 0;
+    final path = p.join(outDir.path, '$baseName.opus');
+    final spool = await TransferSpool.open(path, keepExisting: true);
+    _spool = spool;
+    _sliceBytes = spool.count * OfflineFileEntry.payloadBytesPerFrame;
     _expectedSize = file.payloadBytes;
+    _headSize = null;
+    _headErrorCode = null;
+    _headReceived = false;
+    _decryptFailed = false;
     _requestedFileId = file.fileId;
     _mismatchedHeadId = null;
     _fileHead = Completer<FileHeadInfo>();
     _fileDone = Completer<void>();
     _activeFileId = '${file.fileId}';
-    _decryptEnabled = crypto.hasFileDecryptor(_activeFileId!);
+    _decryptEnabled = false;
     _decryptedChunks = 0;
-    _rawFallbackChunks = 0;
 
     try {
       // Match Feishu WiFiWebSocketManager.buildFileHeaderRequestCommand:
@@ -810,28 +955,31 @@ class WifiExportService {
       _ws?.sink.add(reqHex);
       _log('Requested file ${file.fileId}');
 
-      // Wait for header (optional — some firmwares stream immediately)
+      // Wait for header before accepting slices.
       try {
         final head = await _fileHead!.future.timeout(
           const Duration(seconds: 20),
         );
         _throwIfMismatchedHead(file.fileId);
-        if (head.errorCode != 0 && head.errorCode != 0xFF) {
-          // Feishu treats code 1 = not exists, 2 = local error, 3 = already complete
+        if (head.errorCode > 0 && head.errorCode != 0xFF) {
           if (head.errorCode == 1) {
             throw StateError('设备上找不到文件 ${file.fileId}');
           }
-          if (head.errorCode == 3) {
-            _log('File already complete on device side');
-          }
+          throw StateError(
+            '设备拒绝通过 Wi‑Fi 传输文件 ${file.fileId}（err=${head.errorCode}）',
+          );
+        }
+        if (_decryptFailed) {
+          throw StateError('无法解密文件 ${file.fileId} 的密钥，请重新连接设备后重试');
         }
         if (head.fileSize > 0) {
+          _headSize = head.fileSize;
           _expectedSize = OfflineFileEntry.payloadBytesForHeadSize(
             head.fileSize,
           );
         }
       } on TimeoutException {
-        _log('No file header in 20s — still waiting for slices/done');
+        throw StateError('等待文件 ${file.fileId} 的加密头（1A/07）超时');
       }
 
       // Wait for completion: either 1A0A or enough bytes
@@ -840,62 +988,83 @@ class WifiExportService {
       );
       while (!_cancelled && DateTime.now().isBefore(deadline)) {
         if (_mismatchedHeadId != null) break;
+        if (_decryptFailed) break;
+        if (_headErrorCode != null && _headErrorCode != 0) break;
         if (_fileDone?.isCompleted == true) break;
         if (_expectedSize > 0 && _sliceBytes >= _expectedSize) break;
+        if (_wsClosed) break;
         await Future<void>.delayed(const Duration(milliseconds: 120));
       }
       _throwIfMismatchedHead(file.fileId);
-
-      if (_fileDone?.isCompleted != true &&
-          !(_expectedSize > 0 && _sliceBytes >= _expectedSize * 0.95)) {
-        if (_sliceBytes == 0) {
-          throw StateError(
-            '未收到文件 ${file.fileId} 的数据。'
-            '请确认已加入 SoftAP ${_progress.ssid ?? ""}。',
-          );
-        }
-        _log('Partial receive $_sliceBytes/$_expectedSize — saving anyway');
+      if (_headErrorCode != null && _headErrorCode != 0) {
+        throw StateError(
+          '设备拒绝通过 Wi‑Fi 传输文件 ${file.fileId}（err=$_headErrorCode）',
+        );
+      }
+      if (_decryptFailed) {
+        throw StateError('无法解密文件 ${file.fileId} 的密钥，请重新连接设备后重试');
       }
 
-      await _fileSink?.flush();
-      await _fileSink?.close();
-      _fileSink = null;
-
-      if (_sliceBytes == 0) {
-        try {
-          await ioFile.delete();
-        } catch (_) {}
+      if (_cancelled) {
+        await spool.close();
+        _spool = null;
         return null;
       }
 
-      // If nothing decrypted, rename to .bin so it's obvious.
-      if (_decryptedChunks == 0 && _rawFallbackChunks > 0) {
-        final rawFile = File(pathRaw);
-        if (await ioFile.exists()) {
-          await ioFile.rename(pathRaw);
-          path = pathRaw;
-        } else if (await rawFile.exists()) {
-          path = pathRaw;
-        }
-        _log('Saved raw (no decrypt) → $path');
-      } else {
-        _log(
-          'Saved decrypted $_decryptedChunks chunks'
-          '${_rawFallbackChunks > 0 ? " (+$_rawFallbackChunks raw)" : ""} → $path',
+      if (spool.count == 0) {
+        await spool.close();
+        _spool = null;
+        throw StateError(
+          '未收到文件 ${file.fileId} 的数据。'
+          '请确认已加入 SoftAP ${_progress.ssid ?? ""}。',
         );
       }
+
+      final verdict = spool.evaluate(
+        listFrames: file.frameCount,
+        headSize: _headSize,
+        gotDone: _fileDone?.isCompleted == true,
+        decrypted: _decryptEnabled && _decryptedChunks > 0,
+      );
+      if (verdict.kind == TransferVerdictKind.rejected) {
+        await spool.remove();
+        _spool = null;
+        throw StateError(verdict.reason);
+      }
+      if (!verdict.isUsable) {
+        // Keep the .part spool on disk so a later BLE/Wi-Fi retry can resume
+        // instead of saving a silently truncated recording as complete.
+        await spool.close();
+        _spool = null;
+        throw StateError(verdict.reason);
+      }
+
+      final finalized = await spool.finalizeToOpus(
+        path,
+        firstSeq: verdict.firstSeq,
+        expectedFrames: verdict.expectedFrames,
+      );
+      _spool = null;
+
+      await saveRecordingHighlights(
+        path,
+        file.fileId,
+        finalized.highlightOffsetsMs,
+      );
+
+      _log(
+        'Saved decrypted $_decryptedChunks chunks '
+        '(filled=${finalized.filled}, marks=${finalized.highlightOffsetsMs.length}) → $path',
+      );
       if (_activeFileId != null) crypto.clearFile(_activeFileId!);
       return path;
     } catch (e) {
-      try {
-        await _fileSink?.close();
-      } catch (_) {}
-      _fileSink = null;
-      if (_sliceBytes == 0) {
-        try {
-          await ioFile.delete();
-        } catch (_) {}
+      if (_decryptFailed && spool.count == 0) {
+        await _spool?.remove();
+      } else {
+        await _spool?.close();
       }
+      _spool = null;
       if (_activeFileId != null) crypto.clearFile(_activeFileId!);
       rethrow;
     } finally {

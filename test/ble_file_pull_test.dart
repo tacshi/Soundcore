@@ -16,29 +16,26 @@ void main() {
   test(
     'completed BLE export preserves only highlight flags as milliseconds',
     () async {
+      final dev = _EncryptedDevice();
       final packets = StreamController<DecodedPacket>();
       addTearDown(packets.close);
-      final file = OfflineFileEntry(
-        fileId: DateTime.now().microsecondsSinceEpoch,
-        sizeBytes: 14640,
-      );
+      final file = OfflineFileEntry(fileId: 1700000010, sizeBytes: 14640);
       final pull = BleFilePull(
         packets: packets.stream,
         write: (_) async {
-          packets.add(_packet(RxCmd.fileHeadId, Uint8List(10)));
+          packets.add(dev.headPacket(file.fileId, 732 * 166));
           for (var i = 0; i < 732; i++) {
-            final frame = _sliceFrame(i);
-            frame[13] = switch (i) {
+            final flags = switch (i) {
               0 => 2,
               460 => 1,
               731 => 4,
               _ => 0,
             };
-            packets.add(_packet(RxCmd.fileSliceId, frame));
+            packets.add(dev.slicePacket(i, flags: flags));
           }
           packets.add(_packet(RxCmd.fileDoneId, Uint8List(10)));
         },
-        crypto: DeviceCrypto(),
+        crypto: dev.clientCrypto(),
       );
       final path = await pull.pullFile(file);
       final audio = File(path);
@@ -55,25 +52,26 @@ void main() {
   );
 
   test('active BLE transfer can outlive the inactivity timeout', () async {
+    final dev = _EncryptedDevice();
     final packets = StreamController<DecodedPacket>();
     final scheduledPackets = <Future<void>>[];
     final file = OfflineFileEntry(
-      fileId: DateTime.now().microsecondsSinceEpoch,
+      fileId: 1700000011,
       sizeBytes: 80, // 4 frames
     );
     final pull = BleFilePull(
       packets: packets.stream,
       write: (_) async {
-        packets.add(_packet(RxCmd.fileHeadId, Uint8List(10)));
+        packets.add(dev.headPacket(file.fileId, 4 * 166));
         for (var i = 0; i < 4; i++) {
           scheduledPackets.add(
             Future<void>.delayed(Duration(milliseconds: 25 * (i + 1)), () {
-              packets.add(_packet(RxCmd.fileSliceId, _sliceFrame(i)));
+              packets.add(dev.slicePacket(i));
             }),
           );
         }
       },
-      crypto: DeviceCrypto(),
+      crypto: dev.clientCrypto(),
     );
 
     final path = await pull.pullFile(
@@ -91,19 +89,20 @@ void main() {
   });
 
   test(
-    'list size is converted to payload bytes when no head key arrives',
+    'list size is converted to payload bytes when head omits file size',
     () async {
+      final dev = _EncryptedDevice();
       final packets = StreamController<DecodedPacket>();
       final scheduled = <Future<void>>[];
       final file = OfflineFileEntry(fileId: 1700000001, sizeBytes: 160);
       final pull = BleFilePull(
         packets: packets.stream,
         write: (_) async {
-          packets.add(_packet(RxCmd.fileHeadId, Uint8List(10)));
+          packets.add(dev.headPacket(file.fileId, 0));
           for (var i = 0; i < 8; i++) {
             scheduled.add(
               Future<void>.delayed(Duration(milliseconds: 10 * (i + 1)), () {
-                packets.add(_packet(RxCmd.fileSliceId, _sliceFrame(i)));
+                packets.add(dev.slicePacket(i));
               }),
             );
           }
@@ -113,7 +112,7 @@ void main() {
             }),
           );
         },
-        crypto: DeviceCrypto(),
+        crypto: dev.clientCrypto(),
       );
 
       final path = await pull.pullFile(file);
@@ -129,6 +128,7 @@ void main() {
   );
 
   test('head size is converted from transport to payload bytes', () async {
+    final dev = _EncryptedDevice();
     final packets = StreamController<DecodedPacket>();
     final scheduled = <Future<void>>[];
     // The list deliberately reports fewer frames than the head.
@@ -136,18 +136,16 @@ void main() {
     final pull = BleFilePull(
       packets: packets.stream,
       write: (_) async {
-        packets.add(
-          _packet(RxCmd.fileHeadId, _headFrame(file.fileId, 4 * 166)),
-        );
+        packets.add(dev.headPacket(file.fileId, 4 * 166));
         for (var i = 0; i < 4; i++) {
           scheduled.add(
             Future<void>.delayed(Duration(milliseconds: 10 * (i + 1)), () {
-              packets.add(_packet(RxCmd.fileSliceId, _sliceFrame(i)));
+              packets.add(dev.slicePacket(i));
             }),
           );
         }
       },
-      crypto: DeviceCrypto(),
+      crypto: dev.clientCrypto(),
     );
 
     final path = await pull.pullFile(
@@ -165,16 +163,17 @@ void main() {
   });
 
   test('a head for another file is rejected', () async {
+    final dev = _EncryptedDevice();
     final packets = StreamController<DecodedPacket>();
     final file = OfflineFileEntry(fileId: 1700000003, sizeBytes: 20);
     final pull = BleFilePull(
       packets: packets.stream,
       write: (_) async {
-        packets.add(_packet(RxCmd.fileHeadId, _headFrame(1700000099, 166)));
-        packets.add(_packet(RxCmd.fileSliceId, _sliceFrame(0)));
+        packets.add(dev.headPacket(1700000099, 166));
+        packets.add(dev.slicePacket(0));
         packets.add(_packet(RxCmd.fileDoneId, Uint8List(10)));
       },
-      crypto: DeviceCrypto(),
+      crypto: dev.clientCrypto(),
     );
     addTearDown(packets.close);
 
@@ -190,11 +189,47 @@ void main() {
   });
 }
 
-Uint8List _headFrame(int fileId, int headSize) {
-  final raw = Uint8List(97);
-  raw.setRange(9, 13, u32Le(fileId));
-  raw.setRange(13, 17, u32Le(headSize));
-  return raw;
+class _EncryptedDevice {
+  final sessionKey = Uint8List.fromList(List.generate(32, (i) => 210 - i));
+  final nonce = Uint8List.fromList(List.generate(16, (i) => i + 1));
+  final sessionNonce = Uint8List.fromList(List.generate(16, (i) => 80 + i));
+  final fileKey = Uint8List.fromList(List.generate(32, (i) => (5 * i) & 0xFF));
+
+  DeviceCrypto clientCrypto() => DeviceCrypto()..sessionKey = sessionKey;
+
+  DecodedPacket headPacket(int fileId, int headSize) {
+    final plain = Uint8List.fromList([
+      ...utf8.encode(DeviceCrypto.fileKeyMagic),
+      ...fileKey,
+    ]);
+    final enc = DeviceCrypto.aesCtrDecrypt(
+      data: plain,
+      key: sessionKey,
+      iv: sessionNonce,
+    )!;
+    final raw = Uint8List(97);
+    raw.setRange(9, 13, u32Le(fileId));
+    raw.setRange(13, 17, u32Le(headSize));
+    raw.setRange(17, 33, nonce);
+    raw.setRange(33, 79, enc);
+    raw.setRange(79, 95, sessionNonce);
+    return _packet(RxCmd.fileHeadId, raw);
+  }
+
+  DecodedPacket slicePacket(int sequence, {int flags = 0}) {
+    final plain = Uint8List(160)
+      ..fillRange(1, 160, (sequence + 1) & 0xFF)
+      ..[0] = 0xBC;
+    final enc = AesCtrStreamDecrypt(
+      fileKey: fileKey,
+      nonce: nonce,
+    ).decryptChunk(plain, sequence)!;
+    final raw = Uint8List(175);
+    raw.setRange(9, 13, u32Le(sequence));
+    raw[13] = flags & 0xFF;
+    raw.setRange(14, 174, enc);
+    return _packet(RxCmd.fileSliceId, raw);
+  }
 }
 
 DecodedPacket _packet(int commandId, Uint8List raw) {
@@ -205,13 +240,4 @@ DecodedPacket _packet(int commandId, Uint8List raw) {
     cmdId: commandId,
     payload: Uint8List(0),
   );
-}
-
-Uint8List _sliceFrame(int sequence) {
-  final raw = Uint8List(175);
-  final sequenceBytes = u32Le(sequence);
-  raw.setRange(9, 13, sequenceBytes);
-  raw[13] = 0;
-  raw.fillRange(14, 174, sequence + 1);
-  return raw;
 }

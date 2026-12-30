@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:anker_recorder/state/recorder_controller.dart';
 import 'package:anker_recorder/protocol/models.dart';
+import 'package:anker_recorder/wifi/wifi_export_service.dart';
 import 'package:anker_recorder/ui/screens/files_screen.dart';
 import 'package:anker_recorder/ui/screens/recording_detail_screen.dart';
 import 'package:anker_recorder/ui/widgets/widgets.dart';
@@ -87,16 +88,72 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       await tester.pump();
       expect(find.byTooltip('正在下载'), findsOneWidget);
+      final wifiAll = find.ancestor(
+        of: find.text('通过 Wi-Fi 下载全部'),
+        matching: find.byType(OutlinedButton),
+      );
+      expect(tester.widget<OutlinedButton>(wifiAll).onPressed, isNotNull);
+      await tester.tap(wifiAll);
+      await tester.pump();
+      expect(c.wifiExportCalls, 1);
+
       final download = iconButton('通过蓝牙下载');
       expect(tester.widget<IconButton>(download).onPressed, isNotNull);
       await tester.tap(download);
       await tester.pump();
       expect(c.downloadingFileId, 102);
+
+      // Even during an active manual BLE download, Wi-Fi transfer stays enabled
+      // and multi-select remains usable to pick files for Wi-Fi transfer.
+      expect(tester.widget<OutlinedButton>(wifiAll).onPressed, isNotNull);
+      await tester.longPress(
+        find.byKey(const ValueKey('device-recording-row-102')),
+      );
+      await tester.pump();
+      expect(c.selectedFileIds, {102});
+      final saveSelected = iconButton('下载所选');
+      expect(tester.widget<IconButton>(saveSelected).onPressed, isNotNull);
     },
   );
 
   testWidgets(
-    'detail download shows progress and enables sharing while backlog continues',
+    'device delete stays available during auto transfer and confirms first',
+    (tester) async {
+      final c = _AutoTransferController();
+      addTearDown(c.dispose);
+      await pumpFiles(tester, c);
+      await tester.tap(find.text('设备端 (2)'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(find.byTooltip('正在下载'), findsOneWidget);
+
+      final deletes = find.byWidgetPredicate(
+        (widget) => widget is IconButton && widget.tooltip == '在设备上删除',
+      );
+      expect(deletes, findsNWidgets(2));
+      expect(
+        tester
+            .widgetList<IconButton>(deletes)
+            .every((b) => b.onPressed != null),
+        isTrue,
+      );
+
+      await tester.tap(deletes.first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('删除设备端录音？'), findsOneWidget);
+      expect(c.deletedIds, isEmpty);
+
+      await tester.tap(find.text('删除'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(c.deletedIds, [103]);
+    },
+  );
+
+  testWidgets(
+    'detail download shows progress, offers Wi-Fi transfer, and enables sharing while backlog continues',
     (tester) async {
       final c = _AutoTransferController();
       addTearDown(c.dispose);
@@ -110,15 +167,26 @@ void main() {
           ),
         ),
       );
-      expect(
-        tester.widget<IconButton>(iconButton('分享录音')).onPressed,
-        isNull,
+      expect(tester.widget<IconButton>(iconButton('分享录音')).onPressed, isNull);
+      final wifiButton = find.ancestor(
+        of: find.text('通过 Wi-Fi 下载'),
+        matching: find.byType(OutlinedButton),
       );
+      expect(tester.widget<OutlinedButton>(wifiButton).onPressed, isNotNull);
       await tester.tap(find.text('下载录音'));
       await tester.pump();
       expect(c.downloadingFileId, 102);
       expect(find.text('下载中…'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(tester.widget<OutlinedButton>(wifiButton).onPressed, isNotNull);
+      await tester.tap(wifiButton);
+      await tester.pump();
+      expect(c.lastWifiTargetIds, [102]);
+      c.wifiError = '等待 SoftAP IP（1A05）超时';
+      await tester.tap(wifiButton);
+      await tester.pump();
+      expect(find.text('等待 SoftAP IP（1A05）超时'), findsOneWidget);
+      c.wifiError = null;
       c.finishDownload();
       await tester.pump();
       expect(c.autoTransferActive, isTrue);
@@ -358,6 +426,92 @@ void main() {
       expect(await File(paths.last).readAsString(), '张三：第一行\n张三：第二行');
     },
   );
+
+  testWidgets(
+    'local selection toolbar places rename left of save and renames a single selected item',
+    (tester) async {
+      const pathA = '/tmp/1783917051_旧名.wav';
+      const pathB = '/tmp/1783917052_第二条.wav';
+      final c = _RenameTrackingController()
+        ..connected = true
+        ..exportedPaths = [pathA, pathB]
+        ..files = [OfflineFileEntry(fileId: 1783917051, sizeBytes: 160)];
+      addTearDown(c.dispose);
+
+      await pumpFiles(tester, c);
+      await tester.longPress(
+        find.byKey(const ValueKey('recording-row-$pathA')),
+      );
+      await tester.pumpAndSettle();
+
+      final renameBtn = iconButton('重命名');
+      final saveBtn = iconButton('保存所选');
+      expect(renameBtn, findsOneWidget);
+      expect(tester.widget<IconButton>(renameBtn).onPressed, isNotNull);
+      expect(
+        tester.getCenter(renameBtn).dx,
+        lessThan(tester.getCenter(saveBtn).dx),
+      );
+      expect(
+        tester.getCenter(renameBtn).dy,
+        closeTo(tester.getCenter(saveBtn).dy, 1),
+      );
+
+      // Selecting a second item disables rename until only 1 item is selected.
+      await tester.tap(find.byKey(const ValueKey('recording-row-$pathB')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<IconButton>(renameBtn).onPressed, isNull);
+
+      // Deselecting the second item re-enables rename and renames the first.
+      await tester.tap(find.byKey(const ValueKey('recording-row-$pathB')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<IconButton>(renameBtn).onPressed, isNotNull);
+
+      await tester.tap(renameBtn);
+      await tester.pumpAndSettle();
+      expect(find.text('重命名录音'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('local-rename-input')),
+        '新名称',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '保存'));
+      await tester.pumpAndSettle();
+
+      expect(c.renamedCalls, [(pathA, '新名称')]);
+      // Selection mode closes cleanly after a successful rename.
+      expect(
+        find.byKey(const ValueKey('recording-selection-toolbar')),
+        findsNothing,
+      );
+
+      // Device tab does not show a rename button.
+      await tester.tap(find.text('设备端 (1)'));
+      await tester.pumpAndSettle();
+      await tester.longPress(
+        find.byKey(const ValueKey('device-recording-row-1783917051')),
+      );
+      await tester.pumpAndSettle();
+      expect(iconButton('重命名'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+class _RenameTrackingController extends RecorderController {
+  _RenameTrackingController() : super(loadPersistedState: false);
+
+  final renamedCalls = <(String, String)>[];
+
+  @override
+  Future<String> renameLocalExport(String path, String label) async {
+    renamedCalls.add((path, label));
+    final updated = '/tmp/1783917051_$label.wav';
+    exportedPaths = [
+      for (final item in exportedPaths) item == path ? updated : item,
+    ];
+    notifyListeners();
+    return updated;
+  }
 }
 
 class _TrackingRecorderController extends RecorderController {
@@ -385,10 +539,29 @@ class _AutoTransferController extends RecorderController {
     ];
   }
 
+  int wifiExportCalls = 0;
+  List<int>? lastWifiTargetIds;
+  String? wifiError;
+  final deletedIds = <int>[];
+
+  @override
+  Future<void> deleteFile(int fileId) async {
+    deletedIds.add(fileId);
+  }
+
   @override
   bool get autoTransferActive => true;
   @override
   int? get activeBleDownloadFileId => downloadingFileId ?? 103;
+  @override
+  Future<WifiEndpoint?> beginWifiExport({List<OfflineFileEntry>? files}) async {
+    wifiExportCalls++;
+    lastWifiTargetIds = files?.map((f) => f.fileId).toList();
+    errorMessage = wifiError;
+    notifyListeners();
+    return null;
+  }
+
   @override
   Future<void> downloadFileOverBle(OfflineFileEntry file) async {
     downloadingFileId = file.fileId;

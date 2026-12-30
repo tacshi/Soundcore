@@ -390,3 +390,68 @@ class SectionLabel extends StatelessWidget {
     );
   }
 }
+
+class NameDialog extends StatefulWidget {
+  const NameDialog({
+    super.key,
+    required this.title,
+    required this.label,
+    required this.initialName,
+    required this.maxLength,
+    required this.validate,
+    this.inputKey,
+  });
+
+  final String title;
+  final String label;
+  final String initialName;
+  final int maxLength;
+  final String Function(String) validate;
+  final Key? inputKey;
+
+  @override
+  State<NameDialog> createState() => _NameDialogState();
+}
+
+class _NameDialogState extends State<NameDialog> {
+  late final _input = TextEditingController(text: widget.initialName);
+  String? _error;
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    try {
+      Navigator.pop(context, widget.validate(_input.text));
+    } on ArgumentError catch (error) {
+      setState(() => _error = error.message?.toString());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.title),
+    content: TextField(
+      key: widget.inputKey,
+      controller: _input,
+      autofocus: true,
+      maxLength: widget.maxLength,
+      decoration: InputDecoration(
+        labelText: widget.label,
+        errorText: _error,
+        counterText: '',
+      ),
+      onSubmitted: (_) => _submit(),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(onPressed: _submit, child: const Text('保存')),
+    ],
+  );
+}
