@@ -1,10 +1,13 @@
 enum SttProvider {
   apple('Apple 设备端'),
   soniox('Soniox'),
-  moss('MOSS Pro');
+  moss('MOSS Pro'),
+  elevenlabs('ElevenLabs');
 
   const SttProvider(this.label);
   final String label;
+
+  bool get supportsTranslation => this == apple || this == soniox;
 
   static SttProvider? parse(Object? value) {
     for (final provider in values) {

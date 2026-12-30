@@ -63,6 +63,7 @@ class AppSettings {
     this.appleSourceLanguage = '',
     this.sonioxApiKey,
     this.mossApiKey,
+    this.elevenLabsApiKey,
     this.autoTranscribe = true,
     this.autoRealtime = true,
     this.transcriptLanguage = 'auto',
@@ -74,6 +75,7 @@ class AppSettings {
 
   final String? sonioxApiKey;
   final String? mossApiKey;
+  final String? elevenLabsApiKey;
 
   /// Null means an existing install has not selected a provider yet.
   final SttProvider? speechProvider;
@@ -91,6 +93,7 @@ class AppSettings {
     String? appleSourceLanguage,
     String? sonioxApiKey,
     String? mossApiKey,
+    String? elevenLabsApiKey,
     bool? autoTranscribe,
     bool? autoRealtime,
     String? transcriptLanguage,
@@ -100,10 +103,14 @@ class AppSettings {
     String? guestLanguage,
     bool clearSoniox = false,
     bool clearMoss = false,
+    bool clearElevenLabs = false,
   }) {
     return AppSettings(
       speechProvider: speechProvider ?? this.speechProvider,
       appleSourceLanguage: appleSourceLanguage ?? this.appleSourceLanguage,
+      elevenLabsApiKey: clearElevenLabs
+          ? null
+          : (elevenLabsApiKey ?? this.elevenLabsApiKey),
       mossApiKey: clearMoss ? null : (mossApiKey ?? this.mossApiKey),
       sonioxApiKey: clearSoniox ? null : (sonioxApiKey ?? this.sonioxApiKey),
       autoTranscribe: autoTranscribe ?? this.autoTranscribe,
@@ -123,6 +130,8 @@ class AppSettings {
     if (sonioxApiKey != null && sonioxApiKey!.isNotEmpty)
       'sonioxApiKey': sonioxApiKey,
     if (mossApiKey != null && mossApiKey!.isNotEmpty) 'mossApiKey': mossApiKey,
+    if (elevenLabsApiKey != null && elevenLabsApiKey!.isNotEmpty)
+      'elevenLabsApiKey': elevenLabsApiKey,
     'autoTranscribe': autoTranscribe,
     'autoRealtime': autoRealtime,
     'transcriptLanguage': transcriptLanguage,
@@ -151,6 +160,7 @@ class AppSettings {
       appleSourceLanguage: _str(map['appleSourceLanguage']) ?? '',
       sonioxApiKey: _str(map['sonioxApiKey']),
       mossApiKey: _str(map['mossApiKey']),
+      elevenLabsApiKey: _str(map['elevenLabsApiKey']),
       autoTranscribe: map['autoTranscribe'] != false,
       autoRealtime: map['autoRealtime'] != false,
       transcriptLanguage: _str(map['transcriptLanguage']) ?? 'auto',

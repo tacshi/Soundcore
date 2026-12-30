@@ -3,6 +3,20 @@ import 'package:anker_recorder/state/app_settings_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('ElevenLabs credentials round-trip independently', () {
+    final settings = AppSettings.fromJson({
+      'speechProvider': 'elevenlabs',
+      'elevenLabsApiKey': 'k',
+      'sonioxApiKey': 's',
+      'mossApiKey': 'm',
+    });
+    expect(settings.toJson()['speechProvider'], 'elevenlabs');
+    expect(settings.toJson()['elevenLabsApiKey'], 'k');
+    final cleared = settings.copyWith(clearElevenLabs: true);
+    expect(cleared.elevenLabsApiKey, isNull);
+    expect(cleared.sonioxApiKey, 's');
+    expect(cleared.mossApiKey, 'm');
+  });
   test('MOSS credentials round-trip independently of Soniox', () {
     final settings = AppSettings.fromJson({
       'speechProvider': 'moss',

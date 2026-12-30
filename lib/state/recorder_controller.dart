@@ -9,6 +9,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../ai/soniox_stt.dart';
+import '../ai/elevenlabs_stt.dart';
+import '../ai/elevenlabs_stt_stream.dart';
 import '../ai/moss_stt.dart';
 import '../ai/soniox_stt_stream.dart';
 import '../ai/soniox_languages.dart';
@@ -74,6 +76,7 @@ class RecorderController extends ChangeNotifier {
     PersistedDeviceLoader? persistedDeviceLoader,
     AppleSpeechService? appleSpeech,
     SonioxSttService? sonioxSpeech,
+    ElevenLabsSttService? elevenLabsSpeech,
     MossSttService? mossSpeech,
     MossJobStore? mossJobStore,
     BackgroundPlaybackService? backgroundPlayback,
@@ -82,6 +85,7 @@ class RecorderController extends ChangeNotifier {
   }) : _ble = ble ?? BleService(),
        _appleSpeech = appleSpeech ?? AppleSpeechService(),
        _sonioxStt = sonioxSpeech ?? SonioxSttService(),
+       _elevenLabsStt = elevenLabsSpeech ?? ElevenLabsSttService(),
        _mossStt = mossSpeech ?? MossSttService(),
        _persistedDeviceLoader = persistedDeviceLoader ?? DeviceStore.load,
        _persistAuth = loadPersistedState,
@@ -325,6 +329,7 @@ class RecorderController extends ChangeNotifier {
     final s = await AppSettingsStore.load();
     if (s.sonioxApiKey != null) _sonioxStt.apiKeyOverride = s.sonioxApiKey;
     _mossStt.apiKeyOverride = s.mossApiKey;
+    _elevenLabsStt.apiKeyOverride = s.elevenLabsApiKey;
     autoTranscribe = s.autoTranscribe;
     autoRealtime = s.autoRealtime;
     transcriptLanguage = s.transcriptLanguage;
@@ -348,7 +353,7 @@ class RecorderController extends ChangeNotifier {
       appleSupported: appleCapabilities.supported,
       sonioxConfigured: _sonioxStt.isConfigured,
     );
-    if (speechProvider == SttProvider.moss ||
+    if (!speechProvider.supportsTranslation ||
         (speechProvider == SttProvider.apple &&
             sttMode == SttDisplayMode.conversation)) {
       sttMode = SttDisplayMode.transcription;
@@ -364,6 +369,7 @@ class RecorderController extends ChangeNotifier {
         appleSourceLanguage: appleSourceLanguage,
         sonioxApiKey: _sonioxStt.apiKeyOverride,
         mossApiKey: _mossStt.apiKeyOverride,
+        elevenLabsApiKey: _elevenLabsStt.apiKeyOverride,
         autoTranscribe: autoTranscribe,
         autoRealtime: autoRealtime,
         transcriptLanguage: transcriptLanguage,
@@ -461,7 +467,7 @@ class RecorderController extends ChangeNotifier {
   void setSpeechProvider(SttProvider provider) {
     if (provider == speechProvider) return;
     speechProvider = provider;
-    if (provider == SttProvider.moss ||
+    if (!provider.supportsTranslation ||
         (provider == SttProvider.apple &&
             sttMode == SttDisplayMode.conversation)) {
       sttMode = SttDisplayMode.transcription;
@@ -487,7 +493,7 @@ class RecorderController extends ChangeNotifier {
     targetLanguage: translationTargetLanguage,
     ownerLanguage: ownerLanguage,
     guestLanguage: guestLanguage,
-    mode: speechProvider == SttProvider.moss
+    mode: !speechProvider.supportsTranslation
         ? SttDisplayMode.transcription
         : sttMode,
     enabled: autoTranscribe,
@@ -495,6 +501,7 @@ class RecorderController extends ChangeNotifier {
     appleTranslationReady: appleTranslationAvailable,
     sonioxKey: _sonioxStt.apiKey,
     mossKey: _mossStt.apiKey,
+    elevenLabsKey: _elevenLabsStt.apiKey,
   );
 
   _RecordingSession? get _currentRecording =>
@@ -509,12 +516,12 @@ class RecorderController extends ChangeNotifier {
   // They still belong to this take and must never adopt the next provider.
   _SpeechConfiguration get _activeConfiguration =>
       _liveConfiguration ?? _settingsConfiguration;
-  bool _isConfigured(_SpeechConfiguration config) =>
-      config.provider == SttProvider.apple
-      ? config.appleReady && config.sourceLanguage.isNotEmpty
-      : config.provider == SttProvider.moss
-      ? config.mossKey?.isNotEmpty == true
-      : config.sonioxKey?.isNotEmpty == true;
+  bool _isConfigured(_SpeechConfiguration config) => switch (config.provider) {
+    SttProvider.apple => config.appleReady && config.sourceLanguage.isNotEmpty,
+    SttProvider.moss => config.mossKey?.isNotEmpty == true,
+    SttProvider.soniox => config.sonioxKey?.isNotEmpty == true,
+    SttProvider.elevenlabs => config.elevenLabsKey?.isNotEmpty == true,
+  };
   bool get _activeSttConfigured => _isConfigured(_activeConfiguration);
   bool get _activeAutoTranscribe => _activeConfiguration.enabled;
   String get activeTranslationTargetLanguage =>
@@ -720,6 +727,7 @@ class RecorderController extends ChangeNotifier {
 
   String _speechErrorMessage(Object error) {
     if (error is MossException) return error.message;
+    if (error is ElevenLabsException) return error.message;
     final code = error is PlatformException ? error.code : error.toString();
     return switch (code) {
       'unsupported' => '此设备不支持设备端处理，请在设置中选择云端语音服务',
@@ -1362,38 +1370,56 @@ class RecorderController extends ChangeNotifier {
     }
   }
 
+  @visibleForTesting
+  ElevenLabsChannelFactory? elevenLabsConnectForTesting;
+
+  @visibleForTesting
+  SttStreamSession createStreamSessionForTesting() =>
+      _createStreamSession(_activeConfiguration);
+
   SttStreamSession _createStreamSession(_SpeechConfiguration config) {
-    if (config.provider == SttProvider.apple) {
-      return _appleSpeech.createStreamSession(
-        sourceLanguage: config.sourceLanguage,
-        targetLanguage:
-            config.mode == SttDisplayMode.translation &&
-                config.appleTranslationReady
-            ? config.targetLanguage
-            : null,
-      );
+    switch (config.provider) {
+      case SttProvider.apple:
+        return _appleSpeech.createStreamSession(
+          sourceLanguage: config.sourceLanguage,
+          targetLanguage:
+              config.mode == SttDisplayMode.translation &&
+                  config.appleTranslationReady
+              ? config.targetLanguage
+              : null,
+        );
+      case SttProvider.elevenlabs:
+        return ElevenLabsSttStreamSession(
+          apiKey: config.elevenLabsKey!,
+          language: config.sourceLanguage,
+          initialText: _currentRecording?.text ?? '',
+          connect: elevenLabsConnectForTesting,
+        );
+      case SttProvider.moss:
+        throw StateError('MOSS does not support streaming');
+      case SttProvider.soniox:
+        final communication = config.mode == SttDisplayMode.conversation;
+        final translationConfig = switch (config.mode) {
+          SttDisplayMode.transcription => const SonioxTranslationConfig.none(),
+          SttDisplayMode.translation => SonioxTranslationConfig.oneWay(
+            config.targetLanguage,
+          ),
+          SttDisplayMode.conversation => SonioxTranslationConfig.twoWay(
+            config.ownerLanguage,
+            config.guestLanguage,
+          ),
+        };
+        return SonioxSttStreamSession(
+          apiKey: config.sonioxKey!,
+          sampleRate: 16000,
+          languageHints: communication
+              ? [config.ownerLanguage, config.guestLanguage]
+              : (config.sourceLanguage == 'auto'
+                    ? const []
+                    : [config.sourceLanguage]),
+          translation: translationConfig,
+        );
     }
-    final communication = config.mode == SttDisplayMode.conversation;
-    final translationConfig = switch (config.mode) {
-      SttDisplayMode.transcription => const SonioxTranslationConfig.none(),
-      SttDisplayMode.translation => SonioxTranslationConfig.oneWay(
-        config.targetLanguage,
-      ),
-      SttDisplayMode.conversation => SonioxTranslationConfig.twoWay(
-        config.ownerLanguage,
-        config.guestLanguage,
-      ),
-    };
-    return SonioxSttStreamSession(
-      apiKey: config.sonioxKey!,
-      sampleRate: 16000,
-      languageHints: communication
-          ? [config.ownerLanguage, config.guestLanguage]
-          : (config.sourceLanguage == 'auto'
-                ? const []
-                : [config.sourceLanguage]),
-      translation: translationConfig,
-    );
   }
 
   void _flushPendingPcm() {
@@ -1438,7 +1464,9 @@ class RecorderController extends ChangeNotifier {
         }
         final incoming = normalizeSttText(e.text);
         if (incoming.isEmpty) return;
-        if (_activeConfiguration.provider == SttProvider.apple) {
+        if (_activeConfiguration.provider == SttProvider.elevenlabs) {
+          transcriptPartial = incoming;
+        } else if (_activeConfiguration.provider == SttProvider.apple) {
           if (e.speechFinal) {
             transcript = incoming;
             transcriptPartial = null;
@@ -1685,6 +1713,17 @@ class RecorderController extends ChangeNotifier {
     unawaited(_persistSettings());
   }
 
+  void setElevenLabsApiKey(String? key) {
+    final value = key?.trim();
+    _elevenLabsStt.apiKeyOverride = value == null || value.isEmpty
+        ? null
+        : value;
+    notifyListeners();
+    unawaited(_persistSettings());
+  }
+
+  String? get elevenLabsApiKeyStored => _elevenLabsStt.apiKeyOverride;
+
   /// Saved / override keys for Settings text fields (not env-only secrets).
   String? get sonioxApiKeyStored => _sonioxStt.apiKeyOverride;
 
@@ -1702,7 +1741,7 @@ class RecorderController extends ChangeNotifier {
   }
 
   void setSttMode(SttDisplayMode mode) {
-    if (speechProvider == SttProvider.moss &&
+    if (!speechProvider.supportsTranslation &&
         mode != SttDisplayMode.transcription) {
       return;
     }
@@ -2100,25 +2139,39 @@ class RecorderController extends ChangeNotifier {
     bool Function()? isCurrent,
   }) async {
     final config = configuration ?? _activeConfiguration;
-    if (config.provider == SttProvider.apple) {
-      final wavPath = await _convertExportToWav(path);
-      if (isCurrent != null && !isCurrent()) {
-        throw PlatformException(code: 'cancelled');
-      }
-      if (!wavPath.endsWith('.wav')) {
-        throw PlatformException(code: 'audio_invalid');
-      }
-      return _appleSpeech.transcribePath(
-        wavPath,
-        sourceLanguage: config.sourceLanguage,
-        onProgress: onProgress,
-      );
+    switch (config.provider) {
+      case SttProvider.apple:
+        final wavPath = await _convertExportToWav(path);
+        if (isCurrent != null && !isCurrent()) {
+          throw PlatformException(code: 'cancelled');
+        }
+        if (!wavPath.endsWith('.wav')) {
+          throw PlatformException(code: 'audio_invalid');
+        }
+        return _appleSpeech.transcribePath(
+          wavPath,
+          sourceLanguage: config.sourceLanguage,
+          onProgress: onProgress,
+        );
+      case SttProvider.elevenlabs:
+        return _elevenLabsStt.transcribePath(
+          path,
+          language: config.sourceLanguage == 'auto'
+              ? null
+              : config.sourceLanguage,
+          onProgress: onProgress,
+        );
+      case SttProvider.moss:
+        throw StateError('MOSS uses its job queue');
+      case SttProvider.soniox:
+        return _sonioxStt.transcribePath(
+          path,
+          language: config.sourceLanguage == 'auto'
+              ? null
+              : config.sourceLanguage,
+          onProgress: onProgress,
+        );
     }
-    return _sonioxStt.transcribePath(
-      path,
-      language: config.sourceLanguage == 'auto' ? null : config.sourceLanguage,
-      onProgress: onProgress,
-    );
   }
 
   Future<void> _maybeTranscribeRolling(
@@ -2363,6 +2416,7 @@ class RecorderController extends ChangeNotifier {
   /// Decoded Opus frames in the current session (diagnostics).
   int pcmFramesDecoded = 0;
   final SonioxSttService _sonioxStt;
+  final ElevenLabsSttService _elevenLabsStt;
   final MossSttService _mossStt;
   late final MossJobQueue _mossJobs;
   final AppleSpeechService _appleSpeech;
@@ -3650,20 +3704,23 @@ class RecorderController extends ChangeNotifier {
 
     if (active) {
       // New take after a full stop (not pause→resume): wipe live draft UI.
-      final mossResume =
+      final resumableProvider = _currentRecording?.configuration.provider;
+      final resumeSameTake =
           prevWire == 2 &&
-          _currentRecording?.configuration.provider == SttProvider.moss &&
+          (resumableProvider == SttProvider.moss ||
+              resumableProvider == SttProvider.elevenlabs) &&
           (fileId == null ||
               _currentRecording?.fileId == null ||
               _currentRecording?.fileId == fileId);
-      final mossNewFile =
-          _currentRecording?.configuration.provider == SttProvider.moss &&
+      final resumedNewFile =
+          (resumableProvider == SttProvider.moss ||
+              resumableProvider == SttProvider.elevenlabs) &&
           fileId != null &&
           _currentRecording?.fileId != null &&
           _currentRecording?.fileId != fileId;
       if (prevWire == 0 ||
-          mossNewFile ||
-          (source == 'app_start' && !mossResume)) {
+          resumedNewFile ||
+          (source == 'app_start' && !resumeSameTake)) {
         unawaited(_beginNewLiveTranscriptSession());
       }
       _bindCurrentRecording(fileId: fileId);
@@ -5797,6 +5854,7 @@ class RecorderController extends ChangeNotifier {
     unawaited(_player.dispose());
     unawaited(_realtime.dispose());
     _sonioxStt.dispose();
+    _elevenLabsStt.dispose();
     _mossJobs.dispose();
     unawaited(_appleSpeech.dispose());
     _wifi.dispose();
@@ -5818,6 +5876,7 @@ class _SpeechConfiguration {
     required this.appleTranslationReady,
     this.sonioxKey,
     this.mossKey,
+    this.elevenLabsKey,
   });
   final SttProvider provider;
   final String sourceLanguage;
@@ -5830,6 +5889,7 @@ class _SpeechConfiguration {
   final bool appleTranslationReady;
   final String? sonioxKey;
   final String? mossKey;
+  final String? elevenLabsKey;
 
   _SpeechConfiguration withSourceLanguage(String source) =>
       _SpeechConfiguration(
@@ -5844,6 +5904,7 @@ class _SpeechConfiguration {
         appleTranslationReady: appleTranslationReady,
         sonioxKey: sonioxKey,
         mossKey: mossKey,
+        elevenLabsKey: elevenLabsKey,
       );
 }
 

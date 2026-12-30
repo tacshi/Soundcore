@@ -61,6 +61,15 @@ class SettingsScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 14),
                     _TranscriptLanguageSelector(controller: c),
+                  ] else if (c.speechProvider == SttProvider.elevenlabs) ...[
+                    _ApiKeyField(
+                      key: const ValueKey('apikey-elevenlabs'),
+                      label: 'ElevenLabs API Key',
+                      initialValue: c.elevenLabsApiKeyStored ?? '',
+                      onSave: c.setElevenLabsApiKey,
+                    ),
+                    const SizedBox(height: 14),
+                    _TranscriptLanguageSelector(controller: c),
                   ] else if (c.speechProvider == SttProvider.moss)
                     _MossKeyField(controller: c)
                   else
@@ -75,7 +84,7 @@ class SettingsScreen extends StatelessWidget {
                       ),
                     ),
                   ],
-                  if (c.speechProvider != SttProvider.moss) ...[
+                  if (c.speechProvider.supportsTranslation) ...[
                     const Divider(height: 28),
                     _SttModeSelector(controller: c),
                   ],
